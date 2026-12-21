@@ -1,4 +1,4 @@
-# ios_voice_controller 4.0.1
+# ios_voice_controller 4.0.2
 
 iOS 仿系统电话（Flutter · iOS 18+ 端侧变声）。
 

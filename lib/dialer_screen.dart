@@ -85,15 +85,47 @@ class _DialerScreenState extends State<DialerScreen> {
 
   @override
   Widget build(BuildContext context) {
+    // 最近通话 / 通讯录是滚动列表，原生底栏为半透明深灰材质 + 顶部分隔线；
+    // 其余页面（收藏、拨号、语音留言）为纯黑底。
+    // 最近通话 / 通讯录是滚动列表：页面本身仍是纯黑，只有底部 TabBar 与
+    // 底部安全区铺一层原生深灰材质（带顶部分隔线）；其余页面底栏纯黑。
+    final List<Color>? barColors = _tab == 1
+        ? const <Color>[Color(0xFF232325), Color(0xFF1A1A1A)]
+        : (_tab == 2
+            ? const <Color>[Color(0xFF181818), Color(0xFF141414)]
+            : null);
     return Scaffold(
       backgroundColor: _bg,
-      body: SafeArea(
-        child: Column(
-          children: <Widget>[
-            Expanded(child: _buildTabBody()),
-            _buildTabBar(),
-          ],
-        ),
+      body: Stack(
+        children: <Widget>[
+          if (barColors != null)
+            Positioned(
+              left: 0,
+              right: 0,
+              bottom: 0,
+              height: 48 + 34 + 1,
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  gradient: LinearGradient(
+                    begin: Alignment.topCenter,
+                    end: Alignment.bottomCenter,
+                    colors: barColors,
+                  ),
+                  border: const Border(
+                    top: BorderSide(color: Color(0xFF2A2A2C), width: 0.5),
+                  ),
+                ),
+              ),
+            ),
+          SafeArea(
+            child: Column(
+              children: <Widget>[
+                Expanded(child: _buildTabBody()),
+                _buildTabBar(),
+              ],
+            ),
+          ),
+        ],
       ),
     );
   }
@@ -271,10 +303,13 @@ class _DialerScreenState extends State<DialerScreen> {
   // 原生实测：图标中心距底 65pt、图标 24pt、图标与文字间距 6pt、
   // 文字 10pt 中黑，未选中灰 #7D7D7D，选中系统蓝 #0A84FF。
   Widget _buildTabBar() {
+    final bool listTab = _tab == 1 || _tab == 2;
     return Container(
       height: 48,
-      color: _bg,
-      padding: const EdgeInsets.only(top: 4, bottom: 2),
+      padding: const EdgeInsets.only(top: 3.5, bottom: 2),
+      decoration: BoxDecoration(
+        color: listTab ? Colors.transparent : _bg,
+      ),
       child: Row(
         children: <Widget>[
           _navItem(0, CupertinoIcons.star_fill, 27.5, '个人收藏'),

@@ -2,149 +2,179 @@ import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
 
 import 'app_fonts.dart';
-/// 图3 通讯录（无数据，仅保留结构）
+import 'ios_ui.dart';
+
+/// 通讯录（无数据，保留原生结构）——按 iOS 原生 Phone 图 7 对齐：
+/// 返回「列表」/加号、大标题 iPhone、搜索框、我的名片行、右侧 A-Z 索引。
 class ContactsView extends StatelessWidget {
   const ContactsView({super.key});
 
-  static const Color _blue = Color(0xFF0A84FF);
-  static const Color _grey = Color(0xFF8E8E93);
+  static const List<String> _letters = <String>[
+    'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L', 'M',
+    'N', 'O', 'P', 'Q', 'R', 'S', 'T', 'U', 'V', 'W', 'X', 'Y', 'Z', '#',
+  ];
 
   @override
   Widget build(BuildContext context) {
-    const List<String> letters = <String>[
-      'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L', 'M',
-      'N', 'O', 'P', 'Q', 'R', 'S', 'T', 'U', 'V', 'W', 'X', 'Y', 'Z', '#',
-    ];
-
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
+    return Stack(
       children: <Widget>[
-        const SizedBox(height: 6),
-        Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 18),
-          child: Row(
-            children: <Widget>[
-              Row(
-                children: const <Widget>[
-                  Icon(CupertinoIcons.chevron_back, color: _blue, size: 20),
-                  Text('列表', style: TextStyle(color: _blue, fontSize: 16)),
+        // 顶部导航：‹ 列表（左）、＋（右）
+        Positioned(
+          left: 4,
+          top: 6,
+          height: 32,
+          child: Center(
+            child: GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTap: () {},
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: <Widget>[
+                  Transform.translate(
+                    offset: const Offset(0, 0.75),
+                    child: const Icon(CupertinoIcons.chevron_back, color: IosTheme.blue, size: 30),
+                  ),
+                  const SizedBox(width: 0.5),
+                  const Text('列表', style: IosTheme.navBlue),
                 ],
               ),
-              const Spacer(),
-              const Icon(CupertinoIcons.add, color: _blue, size: 22),
-            ],
-          ),
-        ),
-        const SizedBox(height: 6),
-        const Padding(
-          padding: EdgeInsets.symmetric(horizontal: 18),
-          child: Text(
-            'iPhone',
-            style: TextStyle(
-              color: Colors.white,
-              fontFamily: AppFonts.displayFamily,
-              fontSize: 30,
-              fontWeight: FontWeight.bold,
             ),
           ),
         ),
-        const SizedBox(height: 10),
-        Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 18),
-          child: Container(
-            height: 38,
-            padding: const EdgeInsets.symmetric(horizontal: 10),
-            decoration: BoxDecoration(
-              color: const Color(0xFF1C1C1E),
-              borderRadius: BorderRadius.circular(10),
-            ),
-            child: Row(
-              children: const <Widget>[
-                Icon(CupertinoIcons.search, color: _grey, size: 20),
-                SizedBox(width: 6),
-                Expanded(
-                  child: Text(
-                    '搜索',
-                    style: TextStyle(color: _grey, fontSize: 15),
-                  ),
-                ),
-                Icon(CupertinoIcons.mic, color: _grey, size: 20),
-              ],
+        Positioned(
+          right: 19.25,
+          top: 6,
+          height: 32,
+          child: GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTap: () {},
+            child: const Center(
+              child: Icon(CupertinoIcons.add, color: IosTheme.blue, size: 24),
             ),
           ),
         ),
-        const SizedBox(height: 14),
-        Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 18),
+
+        // 大标题 iPhone
+        const Positioned(
+          left: 20,
+          top: 46,
+          child: Text('iPhone', style: IosTheme.largeTitle),
+        ),
+
+        // 搜索框
+        const Positioned(
+          left: 20,
+          right: 20,
+          top: 97,
+          height: 36,
+          child: IosSearchBar(),
+        ),
+
+        // 搜索框下分隔线 y=196（左右各 20pt 缩进）
+        Positioned(
+          left: 20,
+          right: 20,
+          top: 148,
+          height: 0.5,
+          child: Container(color: IosTheme.separator),
+        ),
+
+        // 我的名片行：高 80.5，头像 60pt（x16）、文字 x92
+        Positioned(
+          left: 16,
+          right: 20,
+          top: 148,
+          height: 80.5,
           child: Row(
             children: <Widget>[
-              Container(
-                width: 46,
-                height: 46,
-                decoration: const BoxDecoration(
-                  color: Color(0xFF3A3A3C),
-                  shape: BoxShape.circle,
-                ),
-                child: const Icon(
-                  CupertinoIcons.person_crop_circle_fill,
-                  color: Color(0xFFB0B0B5),
-                  size: 26,
-                ),
-              ),
-              const SizedBox(width: 12),
+              const NativeAvatar(size: 60),
+              const SizedBox(width: 15),
               Column(
+                mainAxisSize: MainAxisSize.min,
+                mainAxisAlignment: MainAxisAlignment.center,
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: const <Widget>[
                   Text(
                     '我的名片',
                     style: TextStyle(
                       color: Colors.white,
-                      fontSize: 19,
+                      fontFamily: AppFonts.family,
+                      fontFamilyFallback: AppFonts.fallback,
+                      fontSize: 20,
                       fontWeight: FontWeight.w600,
+                      height: 1.2,
+                      letterSpacing: 0,
                     ),
                   ),
                   SizedBox(height: 2),
                   Text(
                     '我的名片',
-                    style: TextStyle(color: _grey, fontSize: 12),
+                    style: TextStyle(
+                      color: IosTheme.grey,
+                      fontFamily: AppFonts.family,
+                      fontFamilyFallback: AppFonts.fallback,
+                      fontSize: 13,
+                      fontWeight: FontWeight.w400,
+                      height: 1.2,
+                      letterSpacing: 0,
+                    ),
                   ),
                 ],
               ),
             ],
           ),
         ),
-        const SizedBox(height: 10),
-        const Divider(color: Color(0x33FFFFFF), height: 1),
-        Expanded(
-          child: Row(
-            children: <Widget>[
-              const Expanded(
-                child: Center(
-                  child: Text(
-                    '暂无联系人',
-                    style: TextStyle(color: _grey, fontSize: 15),
-                  ),
-                ),
+
+        // 空态提示（位于我的名片下方剩余区域中心）
+        const Positioned(
+          left: 0,
+          right: 0,
+          top: 229,
+          bottom: 0,
+          child: Center(
+            child: Text(
+              '暂无联系人',
+              style: TextStyle(
+                color: IosTheme.dimGrey,
+                fontFamily: AppFonts.family,
+                fontFamilyFallback: AppFonts.fallback,
+                fontSize: 20,
+                fontWeight: FontWeight.w400,
+                height: 1.0,
+                letterSpacing: 0,
               ),
-              SizedBox(
-                width: 20,
-                child: Column(
-                  mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-                  children: letters
-                      .map(
-                        (String letter) => Text(
-                          letter,
-                          style: const TextStyle(
-                            color: _blue,
-                            fontSize: 9,
-                            fontWeight: FontWeight.w500,
-                          ),
+            ),
+          ),
+        ),
+
+        // 右侧 A-Z # 索引：固定 27 行，行距 14.04pt，从 y≈318 开始
+        Positioned(
+          right: 0,
+          top: 267.3,
+          width: 16,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: _letters
+                .map(
+                  (String letter) => SizedBox(
+                    height: 14.04,
+                    child: Center(
+                      child: Text(
+                        letter,
+                        style: const TextStyle(
+                          color: IosTheme.blue,
+                          fontFamily: AppFonts.family,
+                          fontFamilyFallback: AppFonts.fallback,
+                          fontSize: 11,
+                          fontWeight: FontWeight.w600,
+                          height: 1.0,
+                          letterSpacing: 0,
                         ),
-                      )
-                      .toList(),
-                ),
-              ),
-            ],
+                      ),
+                    ),
+                  ),
+                )
+                .toList(),
           ),
         ),
       ],

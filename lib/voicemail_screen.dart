@@ -1,122 +1,196 @@
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
 
+import 'app_fonts.dart';
 import 'globals.dart';
+import 'ios_ui.dart';
 
-/// 图6 语音留言（静态结构）
+/// 语音信箱 —— 按 iOS 原生 Phone 图 8 对齐：
+/// 导航栏 编辑 / 应答语，大标题 34pt，运营商语音信箱行 + 呼叫胶囊，
+/// 「其他」分组与「已删除的留言」行，分隔线 #333333。
 class VoicemailView extends StatelessWidget {
   const VoicemailView({super.key});
 
-  static const Color _blue = Color(0xFF0A84FF);
-  static const Color _grey = Color(0xFF8E8E93);
+  static const Color _line = Color(0xFF333333);
 
   @override
   Widget build(BuildContext context) {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
+    return Stack(
       children: <Widget>[
-        const SizedBox(height: 6),
-        SizedBox(
-          height: 40,
-          child: Stack(
-            alignment: Alignment.center,
+        // 顶部导航行（高 44，中心 y=70）
+        const Positioned(
+          left: 20,
+          top: 0,
+          height: 44,
+          child: Center(
+            child: Text('编辑', style: IosTheme.navBlue),
+          ),
+        ),
+        const Positioned(
+          right: 20,
+          top: 0,
+          height: 44,
+          child: Center(
+            child: Text('应答语', style: IosTheme.navBlue),
+          ),
+        ),
+
+        // 大标题「语音信箱」
+        const Positioned(
+          left: 20,
+          top: 44,
+          child: Text('语音信箱', style: IosTheme.largeTitle),
+        ),
+
+        // 标题下分隔线：x 34 → 右边缘，y 144
+        Positioned(
+          left: 34,
+          right: 0,
+          top: 96,
+          height: 0.5,
+          child: Container(color: _line),
+        ),
+
+        // 运营商语音信箱 / 副号
+        Positioned(
+          left: 35,
+          top: 107,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
             children: <Widget>[
               const Text(
-                '语音留言',
+                '运营商语音信箱',
                 style: TextStyle(
                   color: Colors.white,
-                  fontSize: 16,
-                  fontWeight: FontWeight.w600,
+                  fontFamily: AppFonts.family,
+                  fontFamilyFallback: AppFonts.fallback,
+                  fontSize: 17,
+                  fontWeight: FontWeight.w400,
+                  height: 1.0,
+                  letterSpacing: 0,
                 ),
               ),
-              Positioned(
-                right: 18,
-                child: Text(
-                  '应答语',
-                  style: TextStyle(color: _blue, fontSize: 16),
-                ),
-              ),
-              Positioned(
-                left: 18,
-                child: Text(
-                  '编辑',
-                  style: TextStyle(color: _blue, fontSize: 16),
-                ),
-              ),
-            ],
-          ),
-        ),
-        const SizedBox(height: 10),
-        Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 18),
-          child: Row(
-            children: <Widget>[
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: <Widget>[
-                    const Text(
-                      '运营商语音信箱',
-                      style: TextStyle(
-                        color: Colors.white,
-                        fontSize: 18,
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
-                    const SizedBox(height: 2),
-                    Text(
-                      Globals.currentPort,
-                      style: const TextStyle(color: _grey, fontSize: 12),
-                    ),
-                  ],
-                ),
-              ),
-              GestureDetector(
-                onTap: () {},
-                child: Container(
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 16, vertical: 7),
-                  decoration: BoxDecoration(
-                    color: const Color(0xFF2C2C2E),
-                    borderRadius: BorderRadius.circular(16),
-                  ),
-                  child: const Text(
-                    '呼叫',
-                    style: TextStyle(color: Colors.white, fontSize: 14),
-                  ),
+              const SizedBox(height: 4),
+              Text(
+                Globals.currentPort,
+                style: const TextStyle(
+                  color: IosTheme.grey,
+                  fontFamily: AppFonts.family,
+                  fontFamilyFallback: AppFonts.fallback,
+                  fontSize: 15,
+                  fontWeight: FontWeight.w400,
+                  height: 1.0,
+                  letterSpacing: 0,
                 ),
               ),
             ],
           ),
         ),
-        const SizedBox(height: 14),
-        const Padding(
-          padding: EdgeInsets.symmetric(horizontal: 18),
+
+        // 呼叫胶囊：66×36.5，底色 #1C1C1E，白字 17pt
+        Positioned(
+          right: 22.0,
+          top: 108.5,
+          width: 66,
+          height: 36.5,
+          child: GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTap: () {},
+            child: Container(
+              alignment: Alignment.center,
+              decoration: BoxDecoration(
+                color: IosTheme.field,
+                borderRadius: BorderRadius.circular(18.25),
+              ),
+              child: const Text(
+                '呼叫',
+                style: TextStyle(
+                  color: Colors.white,
+                  fontFamily: AppFonts.family,
+                  fontFamilyFallback: AppFonts.fallback,
+                  fontSize: 17,
+                  fontWeight: FontWeight.w400,
+                  height: 1.0,
+                  letterSpacing: 0,
+                ),
+              ),
+            ),
+          ),
+        ),
+
+        // 「其他」分组标题
+        const Positioned(
+          left: 34,
+          top: 182,
           child: Text(
             '其他',
-            style: TextStyle(color: _grey, fontSize: 12),
+            style: TextStyle(
+              color: IosTheme.grey,
+              fontFamily: AppFonts.family,
+              fontFamilyFallback: AppFonts.fallback,
+              fontSize: 15,
+              fontWeight: FontWeight.w600,
+              height: 1.0,
+              letterSpacing: 0,
+            ),
           ),
         ),
-        const SizedBox(height: 6),
-        const Divider(color: Color(0x33FFFFFF), height: 1),
-        InkWell(
-          onTap: () {},
-          child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 16),
+
+        // 其他分组下分隔线：x 20 → 右边缘，y 255
+        Positioned(
+          left: 20,
+          right: 0,
+          top: 207,
+          height: 0.5,
+          child: Container(color: const Color(0xFF343434)),
+        ),
+
+        // 已删除的留言行（高 45，中心 y≈277.5）
+        Positioned(
+          left: 35,
+          right: 15.5,
+          top: 207,
+          height: 45,
+          child: GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTap: () {},
             child: Row(
-              children: const <Widget>[
-                Expanded(
+              children: <Widget>[
+                const Expanded(
                   child: Text(
                     '已删除的留言',
-                    style: TextStyle(color: Colors.white, fontSize: 17),
+                    style: TextStyle(
+                      color: Colors.white,
+                      fontFamily: AppFonts.family,
+                      fontFamilyFallback: AppFonts.fallback,
+                      fontSize: 15,
+                      fontWeight: FontWeight.w400,
+                      height: 1.0,
+                      letterSpacing: 0,
+                    ),
                   ),
                 ),
-                Icon(CupertinoIcons.chevron_forward, color: _grey, size: 22),
+                Transform.translate(
+                  offset: const Offset(0, -0.75),
+                  child: const Icon(
+                    CupertinoIcons.chevron_forward,
+                    color: IosTheme.grey,
+                    size: 18,
+                  ),
+                ),
               ],
             ),
           ),
         ),
-        const Divider(color: Color(0x33FFFFFF), height: 1),
+
+        // 行下分隔线：x 34 → 右边缘，y 300
+        Positioned(
+          left: 34,
+          right: 0,
+          top: 252,
+          height: 0.5,
+          child: Container(color: _line),
+        ),
       ],
     );
   }
