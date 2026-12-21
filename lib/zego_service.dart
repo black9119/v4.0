@@ -32,6 +32,10 @@ class ZegoService {
   String _streamId = '';
   bool _publishing = false;
 
+  /// 每次 startPublish/stopPublish 自增。挂断发生在推流启动窗口（_publishing
+  /// 还没置 true）时，旧的 startPublish 协程恢复后凭它识别"这通已作废"。
+  int _publishGen = 0;
+
   /// 2.0 原生变声是否已接管采集
   bool _customCapture = false;
 
@@ -342,11 +346,12 @@ class ZegoService {
   /// 并先等上游回调彻底返回，避免在 Zego 回调里重入原生 SDK。
   Future<void> startPublish() async {
     if (_publishing || _userId.isEmpty) return;
+    final int pubGen = ++_publishGen;
     final String streamId = '${Globals.zegoRoomId}_$_userId';
     _streamId = streamId;
     try {
       await Future<void>.delayed(const Duration(milliseconds: 200));
-      if (_publishing || _userId.isEmpty) return;
+      if (_publishing || _userId.isEmpty || pubGen != _publishGen) return;
       // 铃声用 audioplayers 播过，音频会话可能停在「播放」态，
       // 这里重新锁回听筒 + 通话模式，保证硬件回声消除生效
       // v21：改回听筒。双端外放时，各自喇叭放出来的声音被自己的麦克风收回去，
@@ -419,6 +424,11 @@ class ZegoService {
       if (Globals.useNativeVoice && !deferVoice) {
         // 2.0：自定义采集。enableCustomAudioIO 必须在 startPublishingStream 之前
         await _startNativeCapture();
+        if (pubGen != _publishGen) {
+          RbVoice.instance.logf('Zego: 推流启动期间已挂断，放弃本通（清理采集）');
+          if (_customCapture || _inlineCapture) await _stopNativeCapture();
+          return;
+        }
       } else {
         // 关掉变声开关的分支：必须把采集源显式切回系统麦克风。
         // 上一通如果是自定义采集，这里不切回来就会一直停在 Custom，
@@ -447,9 +457,19 @@ class ZegoService {
         }
         _playingStreams.clear();
       }
+      if (pubGen != _publishGen) {
+        RbVoice.instance.logf('Zego: 推流前已挂断，放弃本通');
+        if (_customCapture || _inlineCapture) await _stopNativeCapture();
+        return;
+      }
       RbVoice.instance.logf('Zego: 准备 startPublishingStream $streamId');
       await ZegoExpressEngine.instance.startPublishingStream(streamId);
       _publishing = true;
+      if (pubGen != _publishGen) {
+        RbVoice.instance.logf('Zego: 推流刚启动但通话已挂断，立即停止');
+        await stopPublish();
+        return;
+      }
       RbVoice.instance.logf('Zego: 推流已开始 $streamId');
       // Zego 在起播放/推流那一瞬间会自己配一次音频会话，很容易把我们刚设好的
       // PlayAndRecord 顶成 SoloAmbient（A 端 iOS 12 就是这样，接起后 1 秒整个
@@ -504,13 +524,29 @@ class ZegoService {
       });
     } catch (e) {
       _publishing = false;
+      _publishGen++;
+      // 推流启动中途抛错时原生采集可能已经挂上，按 generation 失效并收干净
+      if (_customCapture || _inlineCapture) {
+        try {
+          await _stopNativeCapture();
+        } catch (_) {}
+      }
       RbVoice.instance.logf('Zego: 推流失败 $e');
       debugPrint('[Zego] 推流失败: $e');
     }
   }
 
   Future<void> stopPublish() async {
-    if (!_publishing) return;
+    _publishGen++;
+    if (!_publishing) {
+      // 启动窗口内挂断：_publishing 还没置 true，但原生引擎可能已经启起来。
+      // 只收采集，不碰 Zego 的推流状态（startPublish 恢复后凭 generation 中止）。
+      if (_customCapture || _inlineCapture) {
+        diagStage = '空闲';
+        await _stopNativeCapture();
+      }
+      return;
+    }
     _publishing = false;
     // 复位电平监测的"静音计时"，否则上一通的静音会带到下一通，
     // 新通话一开始就误报「对方流持续静音 23s」。
@@ -604,32 +640,26 @@ class ZegoService {
 
   /// 起原生采集并把处理后的 PCM 喂回 Zego
   Future<void> _startNativeCapture() async {
+    final int gen = _publishGen;
     voiceFallbackReason = null;
-    // 端侧变声（MeanVC2，跑在 ONNX Runtime 上）只在 iOS 18 及以上启用。
-    // 低版本真机证据：iPhone 7 / iOS 12.5.7 一进变形就闪退（日志停在「开始装载
-    // MeanVC2 音色」，进程随即重启）。这类机器本来也不需要变声，直接走 Zego 自带
-    // 麦克风这条最朴素的路，少一层自己的采集引擎就少一处炸点。
+    // 端侧变声（MeanVC2，跑在 ONNX Runtime 上）只面向 iOS 18 及以上；
+    // 不支持的系统直接走 Zego 自带麦克风，少一层采集引擎。
     bool osSupportsVoice = false;
     try {
       osSupportsVoice = await RbVoice.instance.meanvcAvailable();
     } catch (_) {}
     if (!osSupportsVoice) {
-      // 低版本（iOS 12 / iPhone 7）彻底不走我们自己的采集引擎了。三条真机证据：
-      //  1) 引擎是全双工（采集 + 耳返输出共用一套 IO），占住输出通道后 Zego 的
-      //     远端播放出不来，右侧声浪恒 0.0 —— 这就是"B 端一直没声音"；
-      //  2) iOS 12 输入节点一次给 4800 帧，踩爆 WSOLA 的内部缓冲（SIGSEGV 闪退）；
-      //  3) 抢会话时 AVFAudio 抛 _engine->IsRunning()，进程 SIGABRT（v16 现场）。
-      // 这台机器本来就不需要变声，交回 Zego 自带麦克风 + Zego 自己的会话管理最稳。
+      // 不支持端侧变声的系统交回 Zego 自带麦克风 + Zego 会话管理。
       voiceFallbackReason = '本机系统不支持端侧变声（需要 iOS 18），这一通是原声';
       diagStage = '原声(引擎关)';
-      RbVoice.instance.logf('低版本：本机不启采集引擎，直接走 Zego 自带麦克风');
+      RbVoice.instance.logf('本机不支持 iOS 18 端侧变声，直接走 Zego 自带麦克风');
       _customCapture = false;
       try {
         await ZegoExpressEngine.instance
             .setAudioSource(ZegoAudioSourceType.Microphone);
         await ZegoExpressEngine.instance.enableAudioCaptureDevice(true);
         await ZegoExpressEngine.instance.muteMicrophone(false);
-        RbVoice.instance.logf('低版本：已切到 Zego 自带麦克风（采集源 Microphone）');
+        RbVoice.instance.logf('已切到 Zego 自带麦克风（采集源 Microphone）');
       } catch (e) {
         debugPrint('[RbVoice] 切回 Zego 自带麦克风失败: $e');
       }
@@ -650,8 +680,9 @@ class ZegoService {
       }
       return;
     }
-    // 兜底：实时通话只支持 MeanVC2 音色；未选或非法 id 统一收敛到默认音色。
-    if (!Globals.isMeanvc2(Globals.voiceModel)) {
+    // 兜底：实时通话只支持 MeanVC2 音色；仅把「非空但非法」的旧音色 id
+    // 收敛到默认音色。空串是用户明确选择的原声，不能强行改成默认明星音色。
+    if (Globals.voiceModel.isNotEmpty && !Globals.isMeanvc2(Globals.voiceModel)) {
       final String forced = Globals.meanvc2VoiceModels.first[0];
       RbVoice.instance.logf(
           '音色「${Globals.voiceModel.isEmpty ? "未选" : Globals.voiceModel}」不适合实时通话，本通改用 $forced');
@@ -676,12 +707,24 @@ class ZegoService {
         voice: osSupportsVoice ? Globals.voiceModel : '',
         inline: true,
       );
+      if (gen != _publishGen) {
+        // 等 103MB 模型装载期间用户已经挂断：native enable 可能刚好把引擎
+        // 起起来，这里必须立刻停掉并复位 Dart 侧标记，否则会残留下一次通话。
+        RbVoice.instance.logf('采集启动返回时通话已结束，立即停引擎并放弃本通');
+        _customCapture = false;
+        _inlineCapture = false;
+        _nativeSampleRate = 0;
+        try {
+          await RbVoice.instance.stop();
+        } catch (_) {}
+        return;
+      }
       // 增益覆盖：上一通调过就续上，否则用模型自带默认
-      if (Globals.meanvc2Gain > 0.1) {
+      if (Globals.meanvc2Gain >= 0.1) {
         await RbVoice.instance.setGain(Globals.meanvc2Gain);
       }
       RbVoice.instance.logf(
-          'MeanVC2 增益=${Globals.meanvc2Gain > 0.1 ? Globals.meanvc2Gain.toStringAsFixed(2) : "模型默认"}');
+          'MeanVC2 增益=${Globals.meanvc2Gain >= 0.1 ? Globals.meanvc2Gain.toStringAsFixed(2) : "模型默认"}');
       // 耳返状态跟着全局开关走：上一通开着的，这一通接着开
       await RbVoice.instance.setSidetone(
           on: Globals.sidetoneEnabled, volume: Globals.sidetoneVolume);
@@ -719,7 +762,7 @@ class ZegoService {
     }
   }
 
-  /// 通话中切换音色（iOS 16+ 才可能生效，iOS 12 上直接返回 false）
+  /// 通话中切换音色（MeanVC2，iOS 18+）
   Future<bool> setVoiceModel(String id) async {
     await Globals.saveVoiceModel(id);
     voiceFallbackReason = null;
@@ -813,9 +856,12 @@ class ZegoService {
 
   /// 实时改 MeanVC2 输出增益（0.1~4.0）。0 表示交回模型默认值 1.0。
   Future<void> setNativeVoiceGain(double gain) async {
-    final double g = gain <= 0.1 ? 0.0 : gain.clamp(0.1, 4.0).toDouble();
+    final double g = gain <= 0.0 ? 0.0 : gain.clamp(0.1, 4.0).toDouble();
     Globals.meanvc2Gain = g;
-    if (g <= 0.1) return;
+    // 0.1 是最小有效增益，不能在这里被当成"关闭"吞掉。写盘由
+    // _openFineTune 关闭弹窗时统一 saveMeanvc2Gain，避免拖动 Slider 时
+    // 每一帧都触发 SharedPreferences 磁盘 IO。
+    if (g < 0.1) return;
     try {
       await RbVoice.instance.setGain(g);
       RbVoice.instance.logf('增益改为 ${g.toStringAsFixed(2)}');

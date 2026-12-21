@@ -8,6 +8,7 @@
 #import <Flutter/Flutter.h>
 #import <mach/mach.h>
 #include <stdarg.h>
+#include <stdio.h>
 #include <math.h>
 #include <unistd.h>
 
@@ -94,6 +95,7 @@ static void rb_log_footprint(NSString *tag) {
 - (void)teardownEngineKeepModel;
 - (BOOL)startInlineEngine;
 - (void)pushInlineOutput:(const float *)src count:(int)n;
+- (void)pushInlinePassthrough:(const float *)src count:(int)n;
 - (int)popInlineOutput:(int16_t *)dst count:(int)n;
 @end
 
@@ -205,6 +207,9 @@ static int rb_perm_int(void) {
   int _zLastSampleRate;  // 上次回调的采样率，变了就报一次
   int _zLastChannel;     // 上次回调的声道数
   BOOL _zLoggedFirstOut;
+  /// 回调采样率/声道变化时置位，由推理线程在下一块前复位引擎重采样与输出环，
+  /// 避免在实时音频线程里抢 _engLock 被一次 100ms+ 的推理卡住。
+  BOOL _zNeedEngineReset;
 }
 
 + (void)registerWithRegistrar:(NSObject<FlutterPluginRegistrar> *)registrar {
@@ -322,6 +327,15 @@ static int rb_perm_int(void) {
       voice = ((NSDictionary *)call.arguments)[@"voice"];
     }
     if (![voice isKindOfClass:[NSString class]]) voice = @"";
+    // 通话中绝不切模型：switchVoice 会销毁正在喂音频的上下文并重新装载 103MB，
+    // 轻则当下换音色/断音，重则音频线程拿到半初始化状态。此处直接忽略，
+    // 下一通 prewarm/enable 会按新的 Globals.voiceModel 装载。
+    if (_inline && _running && ![(voice ?: @"") isEqualToString:(_voice ?: @"")]) {
+      rb_flog(@"preload：通话中忽略切换音色 %@（当前 %@），下一通生效",
+              voice.length ? voice : @"原声", _voice.length ? _voice : @"原声");
+      result(@0);
+      return;
+    }
     dispatch_async(_workQueue, ^{
       [self switchVoice:voice];
       dispatch_async(dispatch_get_main_queue(), ^{
@@ -375,7 +389,7 @@ static int rb_perm_int(void) {
     if ([call.arguments isKindOfClass:[NSDictionary class]]) {
       g = ((NSDictionary *)call.arguments)[@"gain"];
     }
-    if (g && g.floatValue > 0.1f && g.floatValue < 4.0f) {
+    if (g && g.floatValue >= 0.1f && g.floatValue <= 4.0f) {
       _mv2Gain = g.floatValue;
       [_engLock lock];
       if (_mv2) rb_meanvc2_set_gain(_mv2, _mv2Gain);
@@ -476,11 +490,14 @@ static int rb_perm_int(void) {
     NSNumber *prePitch = nil;
     NSNumber *preVpio = nil;
     NSNumber *preInline = nil;
+    NSString *preVoice = nil;
     if ([call.arguments isKindOfClass:[NSDictionary class]]) {
       prePitch = ((NSDictionary *)call.arguments)[@"pitch"];
       preVpio = ((NSDictionary *)call.arguments)[@"vpio"];
       preInline = ((NSDictionary *)call.arguments)[@"inline"];
+      preVoice = ((NSDictionary *)call.arguments)[@"voice"];
     }
+    if (![preVoice isKindOfClass:[NSString class]]) preVoice = nil;
     if ([prePitch isKindOfClass:[NSNumber class]]) _pitch = prePitch.doubleValue;
     if ([preVpio isKindOfClass:[NSNumber class]]) _vpioWanted = preVpio.boolValue;
     if (!rb_meanvc2_platform_supported()) {
@@ -500,8 +517,11 @@ static int rb_perm_int(void) {
       // 一旦建了，本机就有第二套音频 IO，Zego 那边立刻收不到对方（v19 已实测）。
       _inline = YES;
       rb_flog(@"prewarm：inline 模式，只预装模型，不启 AVAudioEngine");
+      // Dart 的 prewarm 总是带 voice 字段（可能为空串=原声）；只有旧调用方
+      // 没传这个键时才沿用当前 _voice。
+      NSString *target = preVoice ? [preVoice copy] : _voice;
       dispatch_async(_workQueue, ^{
-        [self switchVoice:self->_voice];
+        [self switchVoice:target];
         int ready = self->_mv2Ready ? 1 : 0;
         rb_flog(@"prewarm：inline 模型就绪=%d 音色=%@", ready,
                 self->_voice.length ? self->_voice : @"-");
@@ -565,6 +585,12 @@ static int rb_perm_int(void) {
     // 同一个音色已经装载成功就直接复用，避免接听时又编译一遍 103MB 模型
     BOOL same = [_voice isEqualToString:v];
     if (v.length > 0 && same && (_mv2Ready && _mv2)) return;
+    // 通话运行中只允许"复用当前已就绪模型"，任何销毁/装载都会阻塞或打断音频
+    if (_running && _inline) {
+      rb_flog(@"switchVoice：通话中拒绝切换 %@ → %@，下一通生效",
+              _voice.length ? _voice : @"原声", v.length ? v : @"原声");
+      return;
+    }
     // 先摘掉指针再销毁，音频线程/推理线程不会再摸到已释放的上下文
     rb_meanvc2 *oldMv2 = _mv2;
     [_engLock lock];
@@ -603,7 +629,7 @@ static int rb_perm_int(void) {
     _mv2Primed = NO;
     _mv2LoggedBlocks = 0;
     // 通话前调过的增益要能续上
-    if (_mv2 && _mv2Gain > 0.1f) rb_meanvc2_set_gain(_mv2, _mv2Gain);
+    if (_mv2 && _mv2Gain >= 0.1f) rb_meanvc2_set_gain(_mv2, _mv2Gain);
     rb_log_footprint([NSString stringWithFormat:@"装载MeanVC2 %@ 后", v]);
   }
 }
@@ -990,6 +1016,7 @@ static id rb_zego_process_config(int sampleRate, int channel) {
   _zLastSampleRate = 0;
   _zLastChannel = 0;
   _zUnderrun = 0;
+  _zNeedEngineReset = NO;
 
   // 这些缓冲现在跨通话复用（stopEngine 不释放），所以只在第一次分配
   _cap = 4096;
@@ -1031,19 +1058,25 @@ static id rb_zego_process_config(int sampleRate, int channel) {
     return NO;
   }
 
-  if (_shifter) rb_wsola_destroy(_shifter);
-  _shifter = rb_wsola_create(_sampleRate, (float)_pitch);
-  if (!_shifter) {
-    rb_flog(@"inline：WSOLA 创建失败");
-    _running = NO;
-    return NO;
+  // 跨通话复用 WSOLA/降噪上下文，只 reset，不销毁重建：挂断瞬间 Zego 音频
+  // 线程可能还在上一帧回调的尾巴上，销毁/重建会变成 use-after-free。
+  if (_shifter) {
+    rb_wsola_reset(_shifter);
+    rb_wsola_set_pitch(_shifter, (float)_pitch);
+  } else {
+    _shifter = rb_wsola_create(_sampleRate, (float)_pitch);
+    if (!_shifter) {
+      rb_flog(@"inline：WSOLA 创建失败");
+      _running = NO;
+      return NO;
+    }
   }
 
   if (_ns) {
-    rb_ns_destroy(_ns);
-    _ns = NULL;
+    rb_ns_reset(_ns);
+  } else {
+    _ns = rb_ns_create(_sampleRate);
   }
-  _ns = rb_ns_create(_sampleRate);
   if (_ns) {
     rb_ns_set_enabled(_ns, _nsOn ? 1 : 0);
     rb_ns_set_level(_ns, _nsLevel);
@@ -1120,13 +1153,10 @@ static id rb_zego_process_config(int sampleRate, int channel) {
     @synchronized(self) {
       _zRead = 0;
       _zCount = 0;
-      // 引擎内部还压着按旧采样率重采样出来的 ~80ms 数据，不清掉会在新格式下
-      // 被当成新数据放出去（蓝牙耳机接通那一刻的"倍速/发飘"就是这么来的）。
-      if (_mv2) {
-        [_engLock lock];
-        rb_meanvc2_reset_ring(_mv2);
-        [_engLock unlock];
-      }
+      // 不在这里碰 _engLock：Zego 回调是实时线程，推理线程一持有 _engLock
+      // 就是 100ms+，会把这次回调整个卡住。只立个标记，让推理线程在下一块
+      // 之前复位重采样器和内部输出环（旧格式残留 ~80ms 数据不能放到新格式里）。
+      _zNeedEngineReset = YES;
     }
     [self applyInlineDelayForRate:sr bluetooth:[self isBluetoothRoute]];
     if (first) {
@@ -1273,6 +1303,32 @@ static id rb_zego_process_config(int sampleRate, int channel) {
   }
 }
 
+- (void)pushInlinePassthrough:(const float *)src count:(int)n {
+  if (!_zRing || !src || n <= 0) return;
+  if (n > _zCap) {
+    src += (n - _zCap);
+    n = _zCap;
+  }
+  @synchronized(self) {
+    if (!_running) return;
+    if (_zCount + n > _zCap) {
+      int drop = _zCount + n - _zCap;
+      if (drop > _zCount) drop = _zCount;
+      _zRead = (_zRead + drop) % _zCap;
+      _zCount -= drop;
+      _zUnderrun += drop;
+      _zWasUnderrun = YES;
+    }
+    int w = (_zRead + _zCount) % _zCap;
+    for (int i = 0; i < n; i++) {
+      _zRing[w] = src[i];
+      w++;
+      if (w >= _zCap) w = 0;
+    }
+    _zCount += n;
+  }
+}
+
 - (void)pushInlineOutput:(const float *)src count:(int)n {
   if (!_zRing || !src || n <= 0) return;
   if (n > _zCap) {
@@ -1310,7 +1366,11 @@ static id rb_zego_process_config(int sampleRate, int channel) {
 
   // v32：输入能量门。人没说话时直接把 MeanVC2 的输出压到 0：
   // MeanVC2 是 any-to-one 生成模型，静音喂进去也会"编"出一段似人声的东西，
-  // 对方听到的就是变声器自己在喘气。开得快（3.5ms）不削句首，收得稍慢（14ms）。
+  // 对方听到的就是变声器自己在喘气。
+  // v4.0.3 fix：门作用在"引擎输出"上，而 MeanVC2 输入→输出有 ~210ms 算法
+  // 延迟；原来 3.5ms 开 / 14ms 关是按 LLVC 低延迟设的，会在人闭嘴后 14ms
+  // 就把 210ms 前还在路上的词尾整个切掉（吞字/句尾断崖）。改为开门快、关门
+  // 慢（~52ms / ~174ms），配合输入 RMS 自身的 ~100ms 释放，尾音能完整通过。
   double gateTarget;
   const double kSil = 0.0022; // ≈ -53 dBFS：确定没人在说话
   const double kOpen = 0.0075; // ≈ -42 dBFS：轻声说话也算
@@ -1324,6 +1384,7 @@ static id rb_zego_process_config(int sampleRate, int channel) {
   if (_zGateSm < 0.0 || _zGateSm > 1.0) _zGateSm = gateTarget;
 
   @synchronized(self) {
+    if (!_running) return;
     if (_zCount + n > _zCap) {
       int drop = _zCount + n - _zCap;
       if (drop > _zCount) drop = _zCount;
@@ -1338,8 +1399,9 @@ static id rb_zego_process_config(int sampleRate, int channel) {
     // 块长 100ms、增益能跳 5 倍，听感就是"滋啦滋啦"的电流声/抽气声。
     for (int i = 0; i < n; i++) {
       _zOutGainSm += (_zOutGain - _zOutGainSm) * 0.0008;
-      // 门比增益快得多：开门 0.006（≈3.5ms），关门 0.0015（≈14ms）
-      double coef = (gateTarget > _zGateSm) ? 0.006 : 0.0015;
+      // 开门 ~52ms（0.0004@48k）、关门 ~174ms（0.00012@48k）：
+      // 与 MeanVC2 ~210ms 的流式延迟匹配，不削句尾，同时静音时不漏生成底噪。
+      double coef = (gateTarget > _zGateSm) ? 0.0004 : 0.00012;
       _zGateSm += (gateTarget - _zGateSm) * coef;
       double g = _zOutGainSm * _zGateSm;
       double v = (double)src[i] * g;
@@ -1754,6 +1816,19 @@ static id rb_zego_process_config(int sampleRate, int channel) {
     proc = _nsBuf;
   }
 
+  // 原声模式：不做 WSOLA（pitch=0 的 OLA 仍是带延迟和梳状染色的处理，不是直通）。
+  // 4.0 只走 inline；这里直接写回延迟环，保留原采样值。
+  if (!mv2On && _voice.length == 0 && _inline) {
+    float tmp[1024];
+    for (int off = 0; off < frames; off += 1024) {
+      int m = frames - off;
+      if (m > 1024) m = 1024;
+      for (int i = 0; i < m; i++) tmp[i] = proc[off + i];
+      [self pushInlinePassthrough:tmp count:m];
+    }
+    return;
+  }
+
   if (frames > _cap) {
     int newCap = frames * 2;
     // 三个 realloc 必须逐个落地再判：连在一起写"先都 realloc 再一起判断"的话，
@@ -1899,10 +1974,16 @@ static id rb_zego_process_config(int sampleRate, int channel) {
   while (guard++ < 600) {
     float in[RB_WORK_CHUNK];
     int n = 0;
+    BOOL needReset = NO;
+    BOOL noWork = NO;
     @synchronized(self) {
       if (!_running || !(_mv2Ready && _mv2)) {
         _busy = NO;
         return;
+      }
+      if (_zNeedEngineReset) {
+        _zNeedEngineReset = NO;
+        needReset = YES;
       }
       if (_pendN > 0) {
         n = _pendN < RB_WORK_CHUNK ? _pendN : RB_WORK_CHUNK;
@@ -1912,27 +1993,63 @@ static id rb_zego_process_config(int sampleRate, int channel) {
         _lastInTime = CFAbsoluteTimeGetCurrent();
       } else if ([self enginePending] <= 0) {
         _busy = NO;
-        return;
+        noWork = YES;
       }
     }
+    if (needReset) {
+      // 格式切换后的重采样器/输出环复位放在推理线程做，实时回调只立标记
+      [_engLock lock];
+      if (_mv2) rb_meanvc2_reset_ring(_mv2);
+      [_engLock unlock];
+    }
+    if (noWork) return;
 
     float out[RB_WORK_CHUNK * 2];
     int outN = 0;
+    BOOL engineBad = NO;
+    char errBuf[256] = {0};
     CFTimeInterval t0 = CFAbsoluteTimeGetCurrent();
     // _workQueue 上跑推理，不阻塞 Zego 采集回调；_engLock 只和
-    // "引擎销毁/换音色"互斥，推理期间采集回调照常取延迟线。
+    // "引擎复位/销毁/换音色"互斥，推理期间采集回调照常取延迟线。
     rb_meanvc2 *mv2 = NULL;
     [_engLock lock];
     mv2 = _mv2;
     @try {
       if (mv2) {
         outN = rb_meanvc2_process(mv2, n > 0 ? in : NULL, n, out, RB_WORK_CHUNK * 2);
+        if (!rb_meanvc2_is_ready(mv2)) {
+          engineBad = YES;
+          const char *e = rb_meanvc2_last_error(mv2);
+          snprintf(errBuf, sizeof(errBuf), "%s", (e && e[0]) ? e : "unknown");
+        }
       }
     } @catch (NSException *e) {
       NSLog(@"[RbVoice] 处理异常: %@", e.reason);
       outN = 0;
     }
     [_engLock unlock];
+    if (engineBad) {
+      // 不能把 _mv2Ready 留在 YES：那样后续每一帧都会喂给已 failed 的引擎，
+      // 输出恒为 0，对方听到整通静音。降级回 WSOLA/直通并明确落盘。
+      rb_flog(@"MeanVC2 推理失败，本通回退（不再使用引擎）：%.200s", errBuf);
+      @synchronized(self) {
+        _mv2Ready = NO;
+      }
+      break;
+    }
+    {
+      // 推理期间可能已经挂断（stopEngine 把 _running 置 NO 并清空延迟线），
+      // 或回调采样率/路由切换立起了 _zNeedEngineReset；这两种情况下这块
+      // 在途的旧输出都不能再推进延迟线，也不能污染新格式下的链路。
+      BOOL alive = NO;
+      BOOL resetPending = NO;
+      @synchronized(self) {
+        alive = _running && _mv2Ready;
+        resetPending = _zNeedEngineReset;
+      }
+      if (!alive) break;
+      if (resetPending) continue; // 回到循环顶部做 reset_ring，丢弃本块输出
+    }
     CFTimeInterval dt = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0;
     _workMsTotal += dt;
     _workBlocks++;
@@ -1956,8 +2073,12 @@ static id rb_zego_process_config(int sampleRate, int channel) {
     if (_mv2Ready && _mv2) {
       double avgMs = 0, maxMs = 0;
       int blocks = 0;
+      int pendingNow = 0;
       @synchronized(self) {
-        rb_meanvc2_stats(_mv2, &avgMs, &maxMs, &blocks);
+        if (_mv2) {
+          rb_meanvc2_stats(_mv2, &avgMs, &maxMs, &blocks);
+          pendingNow = rb_meanvc2_pending(_mv2);
+        }
       }
       if (blocks >= _mv2LoggedBlocks + 256) {
         _mv2LoggedBlocks = blocks;
@@ -1966,7 +2087,7 @@ static id rb_zego_process_config(int sampleRate, int channel) {
         _outSumSq = 0.0;
         _outN = 0;
         rb_flog(@"MeanVC2 路径 调用=%d 平均%.1fms 峰值%.1fms 缓冲=%.0fms 输出=%.1f dBFS 输入=%.1f dBFS 门=%.2f 输出增益=%.2f",
-                blocks, avgMs, maxMs, rb_meanvc2_pending(_mv2) / 48.0, outDb,
+                blocks, avgMs, maxMs, pendingNow / 48.0, outDb,
                 20.0 * log10(_zInRmsSm > 1e-7 ? _zInRmsSm : 1e-7), _zGateSm, _zOutGainSm);
         rb_log_footprint(@"MeanVC2推理中");
       }
@@ -2048,40 +2169,22 @@ static id rb_zego_process_config(int sampleRate, int channel) {
     [_engine stop];
     _engine = nil;
   }
-  if (_shifter) {
-    rb_wsola_destroy(_shifter);
-    _shifter = NULL;
-  }
+  // 注意：_shifter / _ns / _nsBuf / _in16 / _out16 不在 stopEngine 里释放。
+  // Zego 音频线程可能还停在上一帧 handleFloats 的半路（WSOLA 兜底路径会直接用
+  // 它们），跨通话复用、startInlineEngine 里 reset，dealloc 统一销毁。
   // 销毁模型要等当前这一块推理跑完（_engLock），但采集回调不参与这把锁，
   // 所以这里最坏只等 26ms，不会像原来那样把音频线程连坐。
   // 锁序统一 self → _engLock（推理线程拿锁时并不持有 self），不会反序。
+  // 模型跨通话保留（与前面 switchVoice 的复用设计一致）：只复位流状态，
+  // 不销毁 103MB 的 ONNX 会话。否则挂断后再接听要重新装载 1~3 秒，
+  // Dart 侧 enable 的超时会把这一通直接打回原声。
+  // 真正销毁在 dealloc 或切到原声/换音色时由 switchVoice 完成。
   @synchronized(self) {
     [_engLock lock];
-    if (_mv2) {
-      rb_meanvc2 *oldL = _mv2;
-      _mv2 = NULL;
-      _mv2Ready = NO;
-      _mv2Primed = NO;
-      if (oldL) rb_meanvc2_destroy(oldL);
-    }
+    if (_mv2) rb_meanvc2_reset(_mv2);
     [_engLock unlock];
   }
-  if (_ns) {
-    rb_ns_destroy(_ns);
-    _ns = NULL;
-  }
-  if (_nsBuf) {
-    free(_nsBuf);
-    _nsBuf = NULL;
-  }
-  if (_in16) {
-    free(_in16);
-    _in16 = NULL;
-  }
-  if (_out16) {
-    free(_out16);
-    _out16 = NULL;
-  }
+  // _nsBuf/_in16/_out16/_ns 同理由 dealloc 统一释放（见上）
   if (_zIn) {
     free(_zIn);
     _zIn = NULL;
@@ -2120,6 +2223,24 @@ static id rb_zego_process_config(int sampleRate, int channel) {
   // 顺序很重要：先摘回调、停引擎，再释放采集回调会碰到的缓冲。
   // 原来先 free 后 stopEngine，最后那一小段时间里 Zego 音频线程还能读写已释放内存。
   [self stopEngine];
+  @synchronized(self) {
+    [_engLock lock];
+    if (_mv2) {
+      rb_meanvc2_destroy(_mv2);
+      _mv2 = NULL;
+    }
+    _mv2Ready = NO;
+    _mv2Primed = NO;
+    [_engLock unlock];
+  }
+  if (_shifter) {
+    rb_wsola_destroy(_shifter);
+    _shifter = NULL;
+  }
+  if (_ns) {
+    rb_ns_destroy(_ns);
+    _ns = NULL;
+  }
   if (_in16) free(_in16);
   if (_out16) free(_out16);
   if (_nsBuf) free(_nsBuf);

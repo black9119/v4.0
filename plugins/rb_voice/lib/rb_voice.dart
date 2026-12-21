@@ -43,7 +43,8 @@ class RbVoice {
   /// 预热：提前把音色模型编译+装载好。选音色时或进通话页时调用一次，
   /// 这样接听那一刻直接开采集出声，不需要现场编译 230MB 的模型。
   Future<bool> preload(String voice) {
-    if (voice.isEmpty) return Future<bool>.value(false);
+    // voice 为空表示"原声"：仍下发到原生侧，让 switchVoice('') 释放已装载的
+    // MeanVC2 会话；之前这里直接 return，原生会继续留着上一个音色的 103MB 模型。
     final Future<bool> f = _channel
         .invokeMethod<int>('preload', <String, dynamic>{'voice': voice})
         .then<bool>((int? v) => v == 1, onError: (Object _) => false);
@@ -77,17 +78,31 @@ class RbVoice {
   ///
   /// [pitch] 预热时就把当前预设的半音带上：shifter 是按这个值创建并做变调的，
   /// 预热不传就会用插件默认的 8.0，之后 enable 传别的值也改不动已经在跑的那个。
-  Future<int> prewarm({double pitch = 8.0, bool vpio = true, bool inline = false}) async {
+  Future<int> prewarm({
+    double pitch = 8.0,
+    bool vpio = true,
+    bool inline = false,
+    String voice = '',
+  }) async {
     await _hook();
+    final Future<int> f = _channel
+        .invokeMethod<dynamic>('prewarm', <String, dynamic>{
+          'pitch': pitch,
+          'vpio': vpio,
+          'inline': inline,
+          'voice': voice,
+        })
+        .then<int>((dynamic r) => r is num ? r.toInt() : 0,
+            onError: (Object _) => 0);
+    // 把预热任务记进 _warming：prewarm 自身在接听流程里最多只等 1.5s，
+    // 不能让它和随后的 enable 各装一遍模型（两遍并发会卡在 @synchronized）。
+    _warming = f.then<bool>((int rate) => rate > 0);
     try {
-      final dynamic rate = await _channel
-          .invokeMethod<dynamic>('prewarm',
-              <String, dynamic>{'pitch': pitch, 'vpio': vpio, 'inline': inline})
-          .timeout(const Duration(seconds: 6));
-      if (rate is int) return rate;
-      if (rate is num) return rate.toInt();
-    } catch (_) {}
-    return 0;
+      return await f.timeout(const Duration(seconds: 6),
+          onTimeout: () => 0);
+    } catch (_) {
+      return 0;
+    }
   }
 
   /// 开启变声（同时开始采集）。pitch 单位是半音：+8 ≈ 男声变女声。
@@ -100,16 +115,19 @@ class RbVoice {
     // 有预热任务就先等它完成，保证接听后第一帧就是变声后的声音
     final Future<bool>? warming = _warming;
     if (warming != null) {
-      await warming.timeout(const Duration(seconds: 8), onTimeout: () => false);
+      // 冷装 103MB 模型在 A12 上可能要几秒；等预热的 native 任务真正结束，
+      // 避免 enable 在它还没完成时就再发一次 switchVoice。
+      await warming.timeout(const Duration(seconds: 12), onTimeout: () => false);
       _warming = null;
     }
     dynamic rate;
     try {
-      // 原生侧万一卡在设备锁上，3 秒就放弃，别把整条接听流程拖死
+      // 模型已由 _warming 装载完时 enable 只做挂回调和复位；冷启动兜底放宽到
+      // 10 秒，3 秒会把正在装载的一通判成失败并回退原声。
       rate = await _channel.invokeMethod<dynamic>(
         'enable',
         <String, dynamic>{'pitch': pitch, 'voice': voice, 'inline': inline},
-      ).timeout(const Duration(seconds: 3));
+      ).timeout(const Duration(seconds: 10));
     } catch (_) {
       return 0;
     }

@@ -135,7 +135,8 @@ class _BCallScreenState extends State<BCallScreen> {
           .prewarm(
               pitch: Globals.nativeVoicePitch,
               vpio: Globals.vpioEnabled,
-              inline: true)
+              inline: true,
+              voice: Globals.voiceModel)
           .timeout(const Duration(milliseconds: 1500), onTimeout: () => 0);
       RbVoice.instance.logf('接听：预热结果 rate=$warm（inline：只装模型）');
     } else if (Globals.useNativeVoice) {
@@ -179,6 +180,9 @@ class _BCallScreenState extends State<BCallScreen> {
     _timer?.cancel();
     await AudioManager().stop();
     await _zego.stopPublish();
+    // 通话中选的新音色/原声不会当场切引擎（界面已提示下一通生效），挂断后
+    // 立刻把原生侧模型对齐到 Globals.voiceModel：原声则释放模型，换角则预装。
+    RbVoice.instance.preload(Globals.voiceModel);
     final int duration = _seconds;
     final bool answered = _status == 'in_call';
     _status = 'idle';
@@ -227,8 +231,10 @@ class _BCallScreenState extends State<BCallScreen> {
       Globals.voiceModel = id;
     });
     await Globals.saveVoiceModel(id);
-    // 选好就预编译模型，接听那一刻直接开采集出声，不再现编译
-    if (id.isNotEmpty) {
+    // 只在非通话时预编译/释放模型（id 为空串=原声，原生据此释放已装载模型）。
+    // 通话中永远不要触发模型装载：那会占住原生锁并重装 103MB。
+    final bool publishing = _zego.isPublishing;
+    if (!publishing) {
       RbVoice.instance.preload(id);
     }
     if (!mounted) return;
@@ -239,7 +245,7 @@ class _BCallScreenState extends State<BCallScreen> {
     // （装载持锁 0.3s 会卡死音频线程），以前界面不调用、却照样显示"已生效"，
     // 用户会以为切成功了而实际没变。
     String timing;
-    if (!_zego.isPublishing) {
+    if (!publishing) {
       timing = '（接听后生效）';
     } else if (!_zego.isNativeCaptureOn) {
       timing = '（本通从原声开始，下一通生效）';
@@ -395,13 +401,16 @@ class _BCallScreenState extends State<BCallScreen> {
   }
 
   Future<void> _openFineTune() async {
+    // MeanVC2 是端到端模型：半音滑块改的是 WSOLA 的 _shifter，对 MeanVC2
+    // 完全无效，却会让用户以为改了音高。MeanVC2 下只保留真正生效的输出增益。
+    final bool meanvc2 = Globals.isMeanvc2(Globals.voiceModel);
     double value = Globals.presetOffset;
     // 增益：没调过就用模型默认 1.0，调过就用上次的值
-    double gain = Globals.meanvc2Gain > 0.1 ? Globals.meanvc2Gain : 1.0;
+    double gain = Globals.meanvc2Gain >= 0.1 ? Globals.meanvc2Gain : 1.0;
     final double? result = await showCupertinoModalPopup<double>(
       context: context,
       builder: (BuildContext c) => Container(
-        height: 320,
+        height: meanvc2 ? 236 : 320,
         decoration: const BoxDecoration(
           color: Color(0xF21C1C1E),
           borderRadius: BorderRadius.vertical(top: Radius.circular(14)),
@@ -415,7 +424,9 @@ class _BCallScreenState extends State<BCallScreen> {
                   child: Row(
                     children: <Widget>[
                       Text(
-                        '微调 ${Globals.currentPreset.name}',
+                        meanvc2
+                            ? '输出音量微调'
+                            : '微调 ${Globals.currentPreset.name}',
                         style: const TextStyle(color: Colors.white, fontSize: 16),
                       ),
                       const Spacer(),
@@ -428,24 +439,27 @@ class _BCallScreenState extends State<BCallScreen> {
                     ],
                   ),
                 ),
-                const SizedBox(height: 4),
-                Text(
-                  '${value >= 0 ? '+' : ''}${value.toStringAsFixed(1)} 半音',
-                  style: const TextStyle(color: Colors.white, fontSize: 20),
-                ),
-                Slider(
-                  value: value,
-                  min: -3.0,
-                  max: 3.0,
-                  divisions: 12,
-                  activeColor: const Color(0xFF0A84FF),
-                  onChanged: (double v) => setLocal(() => value = v),
-                ),
-                const Text(
-                  '在当前预设上整体压低沉或抬尖一点，范围 ±3 半音',
-                  style: TextStyle(color: _grey, fontSize: 12),
-                ),
-                const SizedBox(height: 8),
+                if (!meanvc2) ...<Widget>[
+                  const SizedBox(height: 4),
+                  Text(
+                    '${value >= 0 ? '+' : ''}${value.toStringAsFixed(1)} 半音',
+                    style: const TextStyle(color: Colors.white, fontSize: 20),
+                  ),
+                  Slider(
+                    value: value,
+                    min: -3.0,
+                    max: 3.0,
+                    divisions: 12,
+                    activeColor: const Color(0xFF0A84FF),
+                    onChanged: (double v) => setLocal(() => value = v),
+                  ),
+                  const Text(
+                    '在当前预设上整体压低沉或抬尖一点，范围 ±3 半音',
+                    style: TextStyle(color: _grey, fontSize: 12),
+                  ),
+                  const SizedBox(height: 8),
+                ] else
+                  const SizedBox(height: 14),
                 Text(
                   '输出增益 ${gain.toStringAsFixed(2)}×',
                   style: const TextStyle(color: Colors.white, fontSize: 15),
@@ -472,9 +486,12 @@ class _BCallScreenState extends State<BCallScreen> {
         ),
       ),
     );
-    if (result == null) return;
-    await Globals.savePresetOffset(result);
-    await _zego.setNativeVoicePitch(Globals.nativeVoicePitch);
+    // 增益 Slider 是实时生效的，点空白关闭弹窗也要把当前值落盘
+    await Globals.saveMeanvc2Gain(Globals.meanvc2Gain);
+    if (!meanvc2 && result != null) {
+      await Globals.savePresetOffset(result);
+      await _zego.setNativeVoicePitch(Globals.nativeVoicePitch);
+    }
     if (!mounted) return;
     setState(() {});
   }
@@ -482,6 +499,7 @@ class _BCallScreenState extends State<BCallScreen> {
   Future<void> _saveAll() async {
     await Globals.savePreset(Globals.presetId);
     await Globals.savePresetOffset(Globals.presetOffset);
+    await Globals.saveMeanvc2Gain(Globals.meanvc2Gain);
     await Globals.saveDenoise(Globals.denoiseOn, Globals.denoiseLevel);
     _snack('已保存：${Globals.currentPreset.name} · 降噪$_denoiseText');
   }
@@ -624,7 +642,7 @@ class _BCallScreenState extends State<BCallScreen> {
               Text(
                 Globals.voiceModel.isEmpty
                     ? '不变声，系统直采原声'
-                    : '已装载端侧音色：${Globals.voiceLabel(Globals.voiceModel)}',
+                    : '端侧音色：${Globals.voiceLabel(Globals.voiceModel)}（接听时启用）',
                 style: const TextStyle(color: Color(0x99FFFFFF), fontSize: 11),
               ),
               const SizedBox(height: 10),

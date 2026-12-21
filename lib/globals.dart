@@ -193,6 +193,7 @@ class Globals {
   static const String _kVoiceModel = 'voice_model';
   /// 一次性迁移标记：老版本音色已全部下架，首次启动迁移到 MeanVC2 默认音色
   static const String _kMeanvc2Migrated = 'meanvc2_migrated_v1';
+  static const String _kMeanvc2Gain = 'meanvc2_gain';
 
   /// MeanVC2 明星音色（id 以 mv_ 开头）。
   /// 模型文件：assets/meanvc2/{content_160ms,dit_120ms,vocoder}.onnx，
@@ -229,6 +230,17 @@ class Globals {
   /// MeanVC2 输出增益覆盖：0 = 模型默认（1.0）。
   /// 真机上调音量走这个，改完立刻生效，不用重编。
   static double meanvc2Gain = 0.0;
+
+  /// 持久化 Output Gain（0 = 模型默认 1.0；有效范围 0.1~4.0）。
+  static Future<void> saveMeanvc2Gain(double gain) async {
+    if (gain <= 0.0) {
+      meanvc2Gain = 0.0;
+    } else {
+      meanvc2Gain = gain.clamp(0.1, 4.0).toDouble();
+    }
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setDouble(_kMeanvc2Gain, meanvc2Gain);
+  }
 
   /// 这个音色是不是 MeanVC2 音色（原生按前缀选引擎）
   static bool isMeanvc2(String id) => id.startsWith('mv_');
@@ -286,6 +298,10 @@ class Globals {
     denoiseOn = prefs.getBool(_kDenoiseOn) ?? true;
     final int lv = prefs.getInt(_kDenoiseLevel) ?? 1;
     denoiseLevel = lv < 0 ? 0 : (lv > 2 ? 2 : lv);
+    final double storedGain = prefs.getDouble(_kMeanvc2Gain) ?? 0.0;
+    meanvc2Gain = storedGain <= 0.0
+        ? 0.0
+        : (storedGain < 0.1 ? 0.1 : storedGain.clamp(0.1, 4.0).toDouble());
     nativeVoicePitch = semiFor(currentPreset);
     // 2.0：只要上次选过端侧音色或变声预设，冷启动也直接走
     // 「自定义采集 + 端侧变声」；否则会退化成 Zego 系统麦克风直采，听到的是原声。
@@ -294,8 +310,14 @@ class Globals {
 
   static Future<void> saveVoiceModel(String id) async {
     voiceModel = id;
-    recomputeUseNativeVoice();
     final prefs = await SharedPreferences.getInstance();
+    if (id.isEmpty) {
+      // 原声 = 系统麦克风直采：旧的 WSOLA 预设不能残留下来把 useNativeVoice
+      // 重新点着，否则通话时又会走原生变声链路。
+      presetId = 'off';
+      await prefs.setString(_kPresetId, presetId);
+    }
+    recomputeUseNativeVoice();
     await prefs.setString(_kVoiceModel, id);
   }
 

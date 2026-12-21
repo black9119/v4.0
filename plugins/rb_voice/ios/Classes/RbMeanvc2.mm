@@ -736,30 +736,35 @@ static bool extractCache(rb_meanvc2 *c, OrtValue *kv, std::vector<float> &dst, i
     setErr(c, "cache rank=%zu", nd);
     return false;
   }
+  // [4, 1, 2, P, 64]：8 个 (层/头组) 各 P 个位置，每个位置 64 维
+  if (dims[0] != 4 || dims[1] != 1 || dims[2] != 2 || dims[4] != 64 || dims[3] < 0) {
+    setErr(c, "cache unexpected dims [%lld,%lld,%lld,%lld,%lld]",
+           (long long)dims[0], (long long)dims[1], (long long)dims[2],
+           (long long)dims[3], (long long)dims[4]);
+    return false;
+  }
   int P = (int)dims[3];
-  size_t total = (size_t)dims[0] * dims[1] * dims[2] * dims[3] * dims[4];
   float *data = nullptr;
   st = c->ort->GetTensorMutableData(kv, (void **)&data);
   if (st) {
     ortErr(c, st, "cache.data");
     return false;
   }
-  dst.assign(data, data + total);
-  *lenOut = P;
-
-  // sliding-window cap: keep the most recent kKvMaxFrames positions
-  if (*lenOut > kKvMaxFrames) {
-    const int groups = 4 * 1 * 2;
-    const int d = 64;
-    int Pnew = kKvMaxFrames;
-    std::vector<float> trimmed((size_t)groups * Pnew * d);
-    for (int g = 0; g < groups; g++) {
-      const float *src = dst.data() + ((size_t)g * (*lenOut) + (*lenOut - Pnew)) * d;
-      memcpy(trimmed.data() + (size_t)g * Pnew * d, src, (size_t)Pnew * d * sizeof(float));
-    }
-    dst.swap(trimmed);
-    *lenOut = Pnew;
+  if (P > 0 && !data) {
+    setErr(c, "cache data null P=%d", P);
+    return false;
   }
+  // 滑动窗口：只保留最近 kKvMaxFrames 个位置。缓存里的 key 已按各自原始位置
+  // 做过旋转编码，丢掉最旧的位置不会影响相对位置关系和因果 mask。
+  int keep = P > kKvMaxFrames ? kKvMaxFrames : P;
+  const size_t groups = 8;
+  const size_t d = 64;
+  dst.resize(groups * (size_t)keep * d);
+  for (size_t g = 0; g < groups; g++) {
+    const float *src = P > 0 ? data + (g * (size_t)P + (size_t)(P - keep)) * d : data;
+    if (keep > 0) memcpy(dst.data() + g * (size_t)keep * d, src, (size_t)keep * d * sizeof(float));
+  }
+  *lenOut = keep;
   return true;
 }
 
@@ -772,6 +777,14 @@ static bool runDitChunk(rb_meanvc2 *c, int start, int end, int emitN) {
     setErr(c, "cond range missing [%d,%d) base=%llu total=%llu", start, end,
            (unsigned long long)c->condBase, (unsigned long long)condTot);
     return false;
+  }
+  {
+    size_t expect = (size_t)8 * (size_t)c->cacheLen * 64;
+    if (c->cacheLen < 0 || c->kCache.size() != expect || c->vCache.size() != expect) {
+      setErr(c, "dit cache state bad len=%d k=%zu v=%zu", c->cacheLen,
+             c->kCache.size(), c->vCache.size());
+      return false;
+    }
   }
   c->xBuf.assign((size_t)L * 80, 0.0f);
   c->nxBuf.assign((size_t)L * 80, 0.0f);
@@ -980,14 +993,20 @@ rb_meanvc2 *rb_meanvc2_create(const char *modelsDir, const char *voiceId) {
     return c;
   if (!loadSpeaker(c, modelsDir, voiceId)) return c;
 
-  // smoke-run the whole chain with 350 ms of zeros; this checks signatures
-  // and warms graph optimization/allocation pools before a call starts.
+  // smoke-run the whole chain with 370 ms of zeros. 37*160=5920 samples @16k
+  // yields 35 fbank frames: content runs twice -> 28 cond frames -> DiT runs
+  // two chunks (6 steps) -> vocoder runs once, so all three ONNX sessions
+  // actually execute their input signatures and warm graph/memory pools.
+  // (The old 35*160 smoke only reached content: cond=12 < 16, so DiT and
+  // vocoder were never validated until the first real call.)
   c->ready = 1;
   c->failed = 0;
   {
-    std::vector<float> zeros(35 * 160, 0.0f);
+    std::vector<float> zeros(37 * kFrameHop, 0.0f);
     if (!feed16(c, zeros.data(), (int)zeros.size())) {
-      setErr(c, "smoke run failed: %s", c->lastErr[0] ? c->lastErr : "unknown");
+      char keep[512];
+      snprintf(keep, sizeof(keep), "%s", c->lastErr[0] ? c->lastErr : "unknown");
+      setErr(c, "smoke run failed: %s", keep);
       c->ready = 0;
       c->failed = 1;
       return c;
@@ -1004,35 +1023,44 @@ rb_meanvc2 *rb_meanvc2_create(const char *modelsDir, const char *voiceId) {
 int rb_meanvc2_process(rb_meanvc2 *ctx, const float *in48, int frames,
                        float *out48, int outCap) {
   if (!ctx || !ctx->ready || ctx->failed) return 0;
+  if (!out48 || outCap <= 0) return 0;
   if (frames > 0 && !in48) return 0;
-  if (frames <= 0 && (!out48 || outCap <= 0)) return 0;
 
   auto t0 = std::chrono::steady_clock::now();
   const Tables &t = getTables();
 
-  if (frames > 0) {
-    for (int i = 0; i < frames; i++) {
-      ctx->dl[ctx->dlw] = in48[i];
-      ctx->dlw = (ctx->dlw + 1) % kResTaps;
-      if (++ctx->decPhase >= 3) {
-        ctx->decPhase = 0;
-        float s = resDot(t.resH, ctx->dl, ctx->dlw);
-        ctx->b16[ctx->b16N++] = s;
+  // 已 flush 的流不再接收输入，但仍允许把 ring 里的尾巴取完
+  if (frames > 0 && !ctx->finished) {
+    int pos = 0;
+    while (pos < frames) {
+      // 4800@48k = 100ms -> 1600@16k 样本，远小于 b16[16k]；
+      // 单次传入超大 frames（如整段 1s 以上）也不会把 b16 写越界。
+      int take = std::min(frames - pos, 4800);
+      for (int i = 0; i < take; i++) {
+        ctx->dl[ctx->dlw] = in48[pos + i];
+        ctx->dlw = (ctx->dlw + 1) % kResTaps;
+        if (++ctx->decPhase >= 3) {
+          ctx->decPhase = 0;
+          float s = resDot(t.resH, ctx->dl, ctx->dlw);
+          ctx->b16[ctx->b16N++] = s;
+        }
       }
-    }
-    if (ctx->b16N > 0) {
-      int n = ctx->b16N;
-      ctx->b16N = 0;
-      if (!feed16(ctx, ctx->b16, n)) {
-        // leave output ring as is; caller logs error via last_error
-        return 0;
+      pos += take;
+      if (ctx->b16N > 0) {
+        int n = ctx->b16N;
+        ctx->b16N = 0;
+        if (!feed16(ctx, ctx->b16, n)) {
+          // 推理失败已写入 lastErr/failed；先把 ring 里已有样本吐给调用方，
+          // 后续调用返回 0（由上层读 is_ready/last_error 处理）。
+          break;
+        }
       }
     }
   }
 
   int avail = (int)(ctx->ringW - ctx->ringR);
   int m = std::min(avail, outCap);
-  if (out48 && outCap > 0) {
+  if (m > 0) {
     for (int i = 0; i < m; i++) {
       out48[i] = ctx->ring[(size_t)(ctx->ringR % (uint64_t)kOutRing)];
       ctx->ringR++;
