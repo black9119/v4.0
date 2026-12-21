@@ -1136,8 +1136,8 @@ void rb_meanvc2_destroy(rb_meanvc2 *ctx) {
 
 void rb_meanvc2_set_gain(rb_meanvc2 *ctx, float gain) {
   if (!ctx) return;
-  if (gain < 0.1f) gain = 0.1f;
-  if (gain > 4.0f) gain = 4.0f;
+  if (gain < 0.6f) gain = 0.6f;
+  if (gain > 2.4f) gain = 2.4f;
   ctx->gain = gain;
 }
 

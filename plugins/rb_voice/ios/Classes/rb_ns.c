@@ -179,6 +179,11 @@ static void close_frame(rb_ns *c) {
 
 int rb_ns_process(rb_ns *c, const float *in, float *out, int frames) {
     if (!c || !in || !out || frames <= 0) return 0;
+    // 降噪关闭时原样透传，不能只把增益设成 1 却继续跑 100Hz 高通。
+    if (!c->on) {
+        if (out != in) memcpy(out, in, (size_t)frames * sizeof(float));
+        return frames;
+    }
 
     double gStep = (c->gTo - c->gFrom) / (double)c->frameLen;
     double g = c->gFrom;

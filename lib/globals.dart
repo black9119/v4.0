@@ -231,12 +231,18 @@ class Globals {
   /// 真机上调音量走这个，改完立刻生效，不用重编。
   static double meanvc2Gain = 0.0;
 
-  /// 持久化 Output Gain（0 = 模型默认 1.0；有效范围 0.1~4.0）。
+  /// 输出增益有效范围（UI Slider / 持久化 / 原生下发统一使用）。
+  static const double meanvc2GainMin = 0.6;
+  static const double meanvc2GainMax = 2.4;
+
+  /// 持久化 Output Gain（0 = 模型默认 1.0；有效范围 0.6~2.4）。
   static Future<void> saveMeanvc2Gain(double gain) async {
     if (gain <= 0.0) {
       meanvc2Gain = 0.0;
     } else {
-      meanvc2Gain = gain.clamp(0.1, 4.0).toDouble();
+      meanvc2Gain = gain
+          .clamp(meanvc2GainMin, meanvc2GainMax)
+          .toDouble();
     }
     final prefs = await SharedPreferences.getInstance();
     await prefs.setDouble(_kMeanvc2Gain, meanvc2Gain);
@@ -301,7 +307,9 @@ class Globals {
     final double storedGain = prefs.getDouble(_kMeanvc2Gain) ?? 0.0;
     meanvc2Gain = storedGain <= 0.0
         ? 0.0
-        : (storedGain < 0.1 ? 0.1 : storedGain.clamp(0.1, 4.0).toDouble());
+        : storedGain
+            .clamp(meanvc2GainMin, meanvc2GainMax)
+            .toDouble();
     nativeVoicePitch = semiFor(currentPreset);
     // 2.0：只要上次选过端侧音色或变声预设，冷启动也直接走
     // 「自定义采集 + 端侧变声」；否则会退化成 Zego 系统麦克风直采，听到的是原声。

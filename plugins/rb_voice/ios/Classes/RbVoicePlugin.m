@@ -210,6 +210,8 @@ static int rb_perm_int(void) {
   /// 回调采样率/声道变化时置位，由推理线程在下一块前复位引擎重采样与输出环，
   /// 避免在实时音频线程里抢 _engLock 被一次 100ms+ 的推理卡住。
   BOOL _zNeedEngineReset;
+  /// 本通是否已经记录过 MeanVC2 运行期失效并降级原声直通，避免刷日志。
+  BOOL _zLoggedMv2Fallback;
 }
 
 + (void)registerWithRegistrar:(NSObject<FlutterPluginRegistrar> *)registrar {
@@ -384,12 +386,12 @@ static int rb_perm_int(void) {
     result(@(spErr == nil));
   } else if ([call.method isEqualToString:@"setGain"]) {
     // 真机上调音量用：不用重编，Dart 侧 RbVoice.setGain 直接生效。
-    // 合法区间跟 C 侧一致（0.1~4.0），超界忽略。
+    // 合法区间与 UI / Dart 持久化一致（0.6~2.4），超界忽略。
     NSNumber *g = nil;
     if ([call.arguments isKindOfClass:[NSDictionary class]]) {
       g = ((NSDictionary *)call.arguments)[@"gain"];
     }
-    if (g && g.floatValue >= 0.1f && g.floatValue <= 4.0f) {
+    if (g && g.floatValue >= 0.6f && g.floatValue <= 2.4f) {
       _mv2Gain = g.floatValue;
       [_engLock lock];
       if (_mv2) rb_meanvc2_set_gain(_mv2, _mv2Gain);
@@ -1017,6 +1019,7 @@ static id rb_zego_process_config(int sampleRate, int channel) {
   _zLastChannel = 0;
   _zUnderrun = 0;
   _zNeedEngineReset = NO;
+  _zLoggedMv2Fallback = NO;
 
   // 这些缓冲现在跨通话复用（stopEngine 不释放），所以只在第一次分配
   _cap = 4096;
@@ -1083,6 +1086,15 @@ static id rb_zego_process_config(int sampleRate, int channel) {
   }
 
   [self switchVoice:_voice];
+  // 请求了明星音色但模型没装成功（文件缺失/损坏、未知音色、内存不足）时
+  // 明确失败，别让 Dart 以为引擎已启动：否则既不会回退 Zego 系统麦，也没有提示。
+  if (_voice.length > 0 && (!_mv2Ready || !_mv2)) {
+    const char *err = _mv2 ? rb_meanvc2_last_error(_mv2) : "model unavailable";
+    rb_flog(@"inline：MeanVC2 音色 %@ 装载失败（%s），拒绝启动并交回 Dart 回退原声",
+            _voice, err && err[0] ? err : "-");
+    _running = NO;
+    return NO;
+  }
   // 新一通从头开始：清掉上一通残留的积压样本与引擎流状态
   @synchronized(self) {
     _pendN = 0;
@@ -1796,12 +1808,19 @@ static id rb_zego_process_config(int sampleRate, int channel) {
       _inN = 0;
     }
   }
+  BOOL mv2On = (_mv2Ready && _mv2);
+  BOOL wantModel = (_voice.length > 0);
+  BOOL modelUnavailable = wantModel && !mv2On;
+  if (modelUnavailable && !_zLoggedMv2Fallback) {
+    _zLoggedMv2Fallback = YES;
+    rb_flog(@"inline：MeanVC2 音色 %@ 不可用（运行期失效或未就绪），本通降级为原声直通",
+            _voice);
+  }
   if (!_loggedFirstBuf) {
     _loggedFirstBuf = YES;
-    BOOL viaMv2 = (_mv2Ready && _mv2);
     rb_flog(@"收到第一帧麦克风数据 frames=%d 路径=%@ 音色=%@ 降噪=%d/%d 音调=%.1f半音",
             frames,
-            viaMv2 ? @"MeanVC2" : @"WSOLA(原声)",
+            mv2On ? @"MeanVC2" : (modelUnavailable ? @"原声直通(MeanVC2不可用)" : @"WSOLA/原声"),
             _voice.length ? _voice : @"-", _nsOn, _nsLevel, _pitch);
     rb_log_footprint(@"首帧");
   }
@@ -1809,16 +1828,16 @@ static id rb_zego_process_config(int sampleRate, int channel) {
   // 降噪在源头做：WSOLA 升调会把底噪一起抬上去。
   // 但 MeanVC2 不走这条：模型吃的是干净语料，前面再削一遍谱包络，
   // 气息和泛音没了，出来就是"闷、糊、像变声器"。降噪只留给老链路。
-  BOOL mv2On = (_mv2Ready && _mv2);
+  // 降噪关时也不调用，保证原声路径不被 100Hz 高通染色。
   const float *proc = src;
-  if (_ns && _nsBuf && !mv2On) {
+  if (_nsOn && _ns && _nsBuf && !mv2On) {
     rb_ns_process(_ns, src, _nsBuf, frames);
     proc = _nsBuf;
   }
 
-  // 原声模式：不做 WSOLA（pitch=0 的 OLA 仍是带延迟和梳状染色的处理，不是直通）。
+  // 原声/引擎不可用：不做 WSOLA（pitch=0 的 OLA 仍是带延迟和梳状染色的处理，不是直通）。
   // 4.0 只走 inline；这里直接写回延迟环，保留原采样值。
-  if (!mv2On && _voice.length == 0 && _inline) {
+  if (!mv2On && _inline && (!wantModel || modelUnavailable)) {
     float tmp[1024];
     for (int off = 0; off < frames; off += 1024) {
       int m = frames - off;

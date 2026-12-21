@@ -224,7 +224,7 @@ class RbVoice {
     } catch (_) {}
   }
 
-  /// 实时改 MeanVC2 输出增益（0.1~4.0，越界忽略）。模型默认 1.0。
+  /// 实时改 MeanVC2 输出增益（0.6~2.4，越界忽略）。模型默认 1.0。
   Future<void> setGain(double gain) async {
     await _hook();
     try {

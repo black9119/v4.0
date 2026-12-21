@@ -720,18 +720,18 @@ class ZegoService {
         return;
       }
       // 增益覆盖：上一通调过就续上，否则用模型自带默认
-      if (Globals.meanvc2Gain >= 0.1) {
+      if (Globals.meanvc2Gain >= Globals.meanvc2GainMin) {
         await RbVoice.instance.setGain(Globals.meanvc2Gain);
       }
       RbVoice.instance.logf(
-          'MeanVC2 增益=${Globals.meanvc2Gain >= 0.1 ? Globals.meanvc2Gain.toStringAsFixed(2) : "模型默认"}');
+          'MeanVC2 增益=${Globals.meanvc2Gain >= Globals.meanvc2GainMin ? Globals.meanvc2Gain.toStringAsFixed(2) : "模型默认"}');
       // 耳返状态跟着全局开关走：上一通开着的，这一通接着开
       await RbVoice.instance.setSidetone(
           on: Globals.sidetoneEnabled, volume: Globals.sidetoneVolume);
       if (_nativeSampleRate <= 0) {
         // 自己的采集没起来，回退 Zego 自带麦克风，至少能通话
         _customCapture = false;
-        voiceFallbackReason = '变声引擎没启动（采集采样率为 0），这一通是原声';
+        voiceFallbackReason = '变声引擎没启动（模型未就绪或采集启动失败），这一通是原声';
         debugPrint('[RbVoice] 采集没起来，回退 Zego 自带麦克风');
         RbVoice.instance.logf('采集没起来，回退 Zego 自带麦克风');
         // 原生采集没起来，先停掉残留引擎，避免和 Zego 自带麦抢音频会话
@@ -854,14 +854,16 @@ class ZegoService {
     // AVAudioEngine，旧的播放节点挂不上去；耳返完全由 Zego 耳机监听负责。
   }
 
-  /// 实时改 MeanVC2 输出增益（0.1~4.0）。0 表示交回模型默认值 1.0。
+  /// 实时改 MeanVC2 输出增益（0.6~2.4）。0 表示交回模型默认值 1.0。
   Future<void> setNativeVoiceGain(double gain) async {
-    final double g = gain <= 0.0 ? 0.0 : gain.clamp(0.1, 4.0).toDouble();
+    final double g = gain <= 0.0
+        ? 0.0
+        : gain
+            .clamp(Globals.meanvc2GainMin, Globals.meanvc2GainMax)
+            .toDouble();
     Globals.meanvc2Gain = g;
-    // 0.1 是最小有效增益，不能在这里被当成"关闭"吞掉。写盘由
-    // _openFineTune 关闭弹窗时统一 saveMeanvc2Gain，避免拖动 Slider 时
-    // 每一帧都触发 SharedPreferences 磁盘 IO。
-    if (g < 0.1) return;
+    // 0 是"模型默认"哨兵值，不向原生下发；有效区间内的值统一按 0.6~2.4 传递。
+    if (g < Globals.meanvc2GainMin) return;
     try {
       await RbVoice.instance.setGain(g);
       RbVoice.instance.logf('增益改为 ${g.toStringAsFixed(2)}');

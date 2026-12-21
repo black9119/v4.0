@@ -38,6 +38,9 @@ class _BCallScreenState extends State<BCallScreen> {
   String _recordId = '';
   int _seconds = 0;
   Timer? _timer;
+  int _callToken = 0;
+  bool _accepting = false;
+  bool _finishing = false;
 
   @override
   void initState() {
@@ -114,89 +117,128 @@ class _BCallScreenState extends State<BCallScreen> {
     setState(() {});
   }
 
+  bool _acceptStillValid(int token) =>
+      mounted &&
+      token == _callToken &&
+      !_finishing &&
+      (_status == 'ringing' || _status == 'in_call');
+
   Future<void> _accept() async {
-    if (_status == 'in_call') return;
-    RbVoice.instance.logf('接听：停铃声');
-    await AudioManager().stop(); // 先停铃声，再开麦
-    // audioplayers 停铃声会把音频会话一起关掉，App 掉回 SoloAmbient，
-    // 对方的声音和耳返就全没了。停完立刻抢回来，稍后再补一次。
-    await Future<void>.delayed(const Duration(milliseconds: 120));
-    // 只在推流前抢一次会话（此时 Zego 还没开始播远端流，不会和它抢）。
-    // 之前 900ms 那次落在通话中，会把 Zego 的输出单元拆掉，远端彻底没声。
-    await RbVoice.instance.reassertSession();
-    setState(() => _status = 'in_call');
-    _startTimer();
-    // 仅在启用原生变声时预热引擎；原声模式不起 VPIO，避免与 Zego 抢锁。
-    // v20：预热只装模型（inline），绝不建 AVAudioEngine。
-    if (Globals.useNativeVoice && ZegoService.voiceDeferSeconds == 0) {
-      // 等麦克风引擎先就绪，最多等 1.5 秒；没就绪也继续，
-      // 原生侧还有 3 秒兜底，绝不会把接听流程卡死
-      final int warm = await RbVoice.instance
-          .prewarm(
-              pitch: Globals.nativeVoicePitch,
-              vpio: Globals.vpioEnabled,
-              inline: true,
-              voice: Globals.voiceModel)
-          .timeout(const Duration(milliseconds: 1500), onTimeout: () => 0);
-      RbVoice.instance.logf('接听：预热结果 rate=$warm（inline：只装模型）');
-    } else if (Globals.useNativeVoice) {
-      RbVoice.instance.logf(
-          '接听：自检包，前 ${ZegoService.voiceDeferSeconds} 秒不起引擎，到点再切变声');
-    }
-    // 放一声 880Hz 自检音：听到=本机输出链路正常，听不到=问题在本机，别再去查对方。
-    // v23：开了变声（inline）就不放了 —— 它会从喇叭出来被麦克风收进去，
-    // 经过变声变成一声怪叫传给对方，A 那边听到的是"啾"。
-    if (!(Globals.useNativeVoice && ZegoService.voiceDeferSeconds == 0)) {
-      RbVoice.instance.playProbe();
-    }
-    RbVoice.instance.logFootprint('接听前');
-    await _zego.send(<String, dynamic>{'type': 'accept'});
-    RbVoice.instance.logf('接听：已发出 accept，开始推流');
-    await _zego.startPublish(); // 推自己的麦克风流
-    RbVoice.instance.logf('接听：推流流程结束');
-    // 变声链路没起来时明确提示，避免「对象说完全没变声」而这边毫不知情
-    final String? fallback = _zego.voiceFallbackReason;
-    if (fallback != null && mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(fallback),
-          duration: const Duration(seconds: 5),
-          backgroundColor: const Color(0xFFB3261E),
-        ),
-      );
-    }
-    if (_recordId.isNotEmpty) {
-      await Globals.updateCallRecord(_recordId, answered: true);
+    if (_status != 'ringing' || _accepting || _finishing) return;
+    final int token = ++_callToken;
+    _accepting = true;
+    try {
+      RbVoice.instance.logf('接听：停铃声');
+      await AudioManager().stop(); // 先停铃声，再开麦
+      if (!_acceptStillValid(token)) return;
+      // audioplayers 停铃声会把音频会话一起关掉，App 掉回 SoloAmbient，
+      // 对方的声音和耳返就全没了。停完立刻抢回来，稍后再补一次。
+      await Future<void>.delayed(const Duration(milliseconds: 120));
+      if (!_acceptStillValid(token)) return;
+      // 只在推流前抢一次会话（此时 Zego 还没开始播远端流，不会和它抢）。
+      // 之前 900ms 那次落在通话中，会把 Zego 的输出单元拆掉，远端彻底没声。
+      await RbVoice.instance.reassertSession();
+      if (!_acceptStillValid(token)) return;
+      setState(() => _status = 'in_call');
+      _startTimer();
+      // 仅在启用原生变声时预热引擎；原声模式不起 VPIO，避免与 Zego 抢锁。
+      // v20：预热只装模型（inline），绝不建 AVAudioEngine。
+      if (Globals.useNativeVoice && ZegoService.voiceDeferSeconds == 0) {
+        // 等麦克风引擎先就绪，最多等 1.5 秒；没就绪也继续，
+        // 原生侧还有 3 秒兜底，绝不会把接听流程卡死
+        final int warm = await RbVoice.instance
+            .prewarm(
+                pitch: Globals.nativeVoicePitch,
+                vpio: Globals.vpioEnabled,
+                inline: true,
+                voice: Globals.voiceModel)
+            .timeout(const Duration(milliseconds: 1500), onTimeout: () => 0);
+        if (!_acceptStillValid(token)) return;
+        RbVoice.instance.logf('接听：预热结果 rate=$warm（inline：只装模型）');
+      } else if (Globals.useNativeVoice) {
+        RbVoice.instance.logf(
+            '接听：自检包，前 ${ZegoService.voiceDeferSeconds} 秒不起引擎，到点再切变声');
+      }
+      if (!_acceptStillValid(token)) return;
+      // 放一声 880Hz 自检音：听到=本机输出链路正常，听不到=问题在本机，别再去查对方。
+      // v23：开了变声（inline）就不放了 —— 它会从喇叭出来被麦克风收进去，
+      // 经过变声变成一声怪叫传给对方，A 那边听到的是"啾"。
+      if (!(Globals.useNativeVoice && ZegoService.voiceDeferSeconds == 0)) {
+        RbVoice.instance.playProbe();
+      }
+      RbVoice.instance.logFootprint('接听前');
+      if (!_acceptStillValid(token)) return;
+      await _zego.send(<String, dynamic>{'type': 'accept'});
+      if (!_acceptStillValid(token)) return;
+      RbVoice.instance.logf('接听：已发出 accept，开始推流');
+      await _zego.startPublish(); // 推自己的麦克风流
+      if (!_acceptStillValid(token)) return;
+      RbVoice.instance.logf('接听：推流流程结束');
+      // 变声链路没起来时明确提示，避免「对象说完全没变声」而这边毫不知情
+      final String? fallback = _zego.voiceFallbackReason;
+      if (fallback != null && mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(fallback),
+            duration: const Duration(seconds: 5),
+            backgroundColor: const Color(0xFFB3261E),
+          ),
+        );
+      }
+      final String recordId = _recordId;
+      if (recordId.isNotEmpty) {
+        await Globals.updateCallRecord(recordId, answered: true);
+      }
+    } finally {
+      if (token == _callToken) _accepting = false;
     }
   }
 
   Future<void> _hangUp() async {
-    if (_status == 'idle') return;
-    await _zego.send(<String, dynamic>{'type': 'hangup'});
-    await _finishTalk();
+    if (_status == 'idle' || _finishing) return;
+    _finishing = true;
+    _callToken++;
+    _accepting = false;
+    try {
+      await _zego.send(<String, dynamic>{'type': 'hangup'});
+    } catch (_) {
+      // 发送失败也继续本地收尾，避免界面卡在通话中
+    }
+    await _finishTalk(alreadyFinishing: true);
   }
 
-  Future<void> _finishTalk() async {
+  Future<void> _finishTalk({bool alreadyFinishing = false}) async {
+    if (!alreadyFinishing && (_finishing || _status == 'idle')) return;
+    _finishing = true;
+    _callToken++;
+    _accepting = false;
     _timer?.cancel();
-    await AudioManager().stop();
-    await _zego.stopPublish();
-    // 通话中选的新音色/原声不会当场切引擎（界面已提示下一通生效），挂断后
-    // 立刻把原生侧模型对齐到 Globals.voiceModel：原声则释放模型，换角则预装。
-    RbVoice.instance.preload(Globals.voiceModel);
     final int duration = _seconds;
     final bool answered = _status == 'in_call';
-    _status = 'idle';
-    if (mounted) setState(() {});
-    if (_recordId.isNotEmpty) {
-      await Globals.updateCallRecord(
-        _recordId,
-        duration: duration,
-        answered: answered,
-      );
+    final String recordId = _recordId;
+    try {
+      await AudioManager().stop();
+      await _zego.stopPublish();
+      // 通话中选的新音色/原声不会当场切引擎（界面已提示下一通生效），挂断后
+      // 立刻把原生侧模型对齐到 Globals.voiceModel：原声则释放模型，换角则预装。
+      RbVoice.instance.preload(Globals.voiceModel);
+      if (recordId.isNotEmpty) {
+        await Globals.updateCallRecord(
+          recordId,
+          duration: duration,
+          answered: answered,
+        );
+      }
+    } catch (_) {
+      // 收尾异常不应把界面卡在通话中
+    } finally {
+      _recordId = '';
+      _number = '';
+      _seconds = 0;
+      _status = 'idle';
+      _finishing = false;
+      if (mounted) setState(() {});
     }
-    _recordId = '';
-    _number = '';
-    _seconds = 0;
   }
 
   Future<void> _sendCommand(String action) async {
@@ -405,8 +447,12 @@ class _BCallScreenState extends State<BCallScreen> {
     // 完全无效，却会让用户以为改了音高。MeanVC2 下只保留真正生效的输出增益。
     final bool meanvc2 = Globals.isMeanvc2(Globals.voiceModel);
     double value = Globals.presetOffset;
-    // 增益：没调过就用模型默认 1.0，调过就用上次的值
-    double gain = Globals.meanvc2Gain >= 0.1 ? Globals.meanvc2Gain : 1.0;
+    // 增益：没调过就用模型默认 1.0，调过就用上次的值（并收敛到 UI 有效范围）
+    double gain = Globals.meanvc2Gain >= Globals.meanvc2GainMin
+        ? Globals.meanvc2Gain
+            .clamp(Globals.meanvc2GainMin, Globals.meanvc2GainMax)
+            .toDouble()
+        : 1.0;
     final double? result = await showCupertinoModalPopup<double>(
       context: context,
       builder: (BuildContext c) => Container(
@@ -466,8 +512,8 @@ class _BCallScreenState extends State<BCallScreen> {
                 ),
                 Slider(
                   value: gain,
-                  min: 0.6,
-                  max: 2.4,
+                  min: Globals.meanvc2GainMin,
+                  max: Globals.meanvc2GainMax,
                   divisions: 36,
                   activeColor: const Color(0xFF0A84FF),
                   // 只动 MeanVC2 的输出电平，立刻生效，不用挂断重连
