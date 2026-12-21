@@ -822,11 +822,12 @@ class ZegoService {
     }
   }
 
-  /// 通话中切换音色（MeanVC2，iOS 18+）
+  /// 通话中切换音色（MeanVC2，iOS 18+）。
+  /// 两个 MeanVC2 音色之间走声纹热切、本通立即生效；切回原声仍下一通生效。
   Future<bool> setVoiceModel(String id) async {
     await Globals.saveVoiceModel(id);
     voiceFallbackReason = null;
-    if (!_customCapture) return false;
+    if (!_customCapture || id.isEmpty) return false;
     try {
       return await RbVoice.instance.setVoice(id);
     } catch (e) {

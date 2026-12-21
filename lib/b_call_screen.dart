@@ -233,9 +233,9 @@ class _BCallScreenState extends State<BCallScreen> {
     try {
       await AudioManager().stop();
       await _zego.stopPublish();
-      // 通话中选的新音色/原声不会当场切引擎（界面已提示下一通生效），挂断后
-      // 立刻把原生侧模型对齐到 Globals.voiceModel：原声则释放模型，换角则预装。
-      // 模型加载失败直接挂断时不再重复装一遍坏模型。
+      // 通话中选的新音色：MeanVC2 之间走 1KB 声纹热切，本通立即生效；
+      // 原声或热切失败则下一通生效。挂断后把原生侧模型对齐到 Globals.voiceModel：
+      // 原声则释放模型，换角则预装。模型加载失败直接挂断时不再重复装坏模型。
       if (!_zego.voiceModelLoadFailed) {
         RbVoice.instance.preload(Globals.voiceModel);
       }
@@ -310,9 +310,15 @@ class _BCallScreenState extends State<BCallScreen> {
       timing = '（本通从原声开始，下一通生效）';
     } else {
       final bool ok = await _zego.setVoiceModel(id);
-      timing = ok ? '' : '（通话中不切引擎，下一通生效）';
+      if (ok) {
+        timing = '（通话中已生效）';
+      } else {
+        timing = id.isEmpty
+            ? '（本通保持当前音色，下一通生效）'
+            : '（通话中未能切换，下一通生效）';
+      }
     }
-    _snack(id.isEmpty ? '已切回原声$timing' : '${Globals.voiceLabel(id)}$timing');
+    _snack(id.isEmpty ? '已切回原声$timing' : '已切换：${Globals.voiceLabel(id)}$timing');
   }
 
   Future<void> _openPresetPicker() async {
@@ -705,7 +711,7 @@ class _BCallScreenState extends State<BCallScreen> {
               Text(
                 Globals.voiceModel.isEmpty
                     ? '不变声，系统直采原声'
-                    : '端侧音色：${Globals.voiceLabel(Globals.voiceModel)}（接听时启用）',
+                    : '端侧音色：${Globals.voiceLabel(Globals.voiceModel)}${_status == "in_call" ? '（通话中可实时切换）' : '（接听时启用）'}',
                 style: const TextStyle(color: Color(0x99FFFFFF), fontSize: 11),
               ),
               const SizedBox(height: 10),

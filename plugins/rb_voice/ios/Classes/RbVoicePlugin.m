@@ -94,6 +94,7 @@ static void rb_log_footprint(NSString *tag) {
 - (BOOL)startEngineWithSessionSetup:(BOOL)doSessionSetup;
 - (void)teardownEngineKeepModel;
 - (BOOL)startInlineEngine;
+- (BOOL)liveSwitchVoice:(NSString *)voice;
 - (void)pushInlineOutput:(const float *)src count:(int)n;
 - (void)pushInlinePassthrough:(const float *)src count:(int)n;
 - (int)popInlineOutput:(int16_t *)dst count:(int)n;
@@ -306,14 +307,25 @@ static int rb_perm_int(void) {
       voice = ((NSDictionary *)call.arguments)[@"voice"];
     }
     if (![voice isKindOfClass:[NSString class]]) voice = @"";
-    // 通话中（inline 已经挂着）不允许切音色：switchVoice 要在 @synchronized(self) 里
-    // 装载 300ms 的 ONNX 会话，而 Zego 的采集回调也抢这把锁 —— 那 300ms 采集会整个卡住。
+    // 通话中（inline 运行中）：不重建 103MB ONNX 会话，只热切 1KB 声纹。
     if (_inline && _running) {
-      rb_flog(@"通话中不允许切音色（会卡住音频线程），挂断后再切：%@", voice);
-      dispatch_async(dispatch_get_main_queue(), ^{ result(@(0)); });
+      if (voice.length == 0 || ![voice hasPrefix:@"mv_"]) {
+        rb_flog(@"通话中切音色拒绝：只支持 MeanVC2 音色之间热切（收到 %@）",
+                voice.length ? voice : @"原声");
+        dispatch_async(dispatch_get_main_queue(), ^{ result(@(0)); });
+        return;
+      }
+      // 只等当前一个推理块（约 20~30ms）跑完，在推理线程的锁边界替换 spk，
+      // 不碰原生采集线程，也不销毁模型。
+      dispatch_async(_workQueue, ^{
+        BOOL ok = [self liveSwitchVoice:voice];
+        dispatch_async(dispatch_get_main_queue(), ^{
+          result(@(ok ? 1 : 0));
+        });
+      });
       return;
     }
-    // 切音色要编译/装载模型，放后台队列，别卡主线程
+    // 非通话中切音色要编译/装载模型，放后台队列，别卡主线程
     dispatch_async(_workQueue, ^{
       [self switchVoice:voice];
       dispatch_async(dispatch_get_main_queue(), ^{
@@ -567,6 +579,40 @@ static int rb_perm_int(void) {
 }
 
 // ---------------- 模型目录与音色切换 ----------------
+
+/// 通话中热切音色：只替换 256 维声纹并清空 DiT KV cache，不重建 ONNX 会话。
+/// 返回 YES 表示已生效；失败时保留当前音色，下一通会按新偏好重新装载。
+- (BOOL)liveSwitchVoice:(NSString *)voice {
+  NSString *v = voice ?: @"";
+  @synchronized(self) {
+    if (!(_inline && _running && _mv2Ready && _mv2)) {
+      rb_flog(@"通话中热切音色失败：引擎/模型未就绪（当前 %@，目标 %@）",
+              _voice.length ? _voice : @"原声", v.length ? v : @"原声");
+      return NO;
+    }
+    if ([_voice isEqualToString:v]) return YES;
+    if (![v hasPrefix:@"mv_"]) return NO;
+    NSString *dir = [self meanvc2ModelsDir];
+    if (dir.length == 0) {
+      rb_flog(@"通话中热切音色失败：模型目录找不到");
+      return NO;
+    }
+    NSString *oldVoice = [_voice copy] ?: @"";
+    CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
+    // 锁序 self → _engLock；推理线程只持 _engLock，不持 self，不会死锁。
+    // 推理线程采集回调不拿 _engLock，所以最多只等当前一个 20~30ms 推理块。
+    [_engLock lock];
+    int rc = rb_meanvc2_set_speaker(_mv2, dir.UTF8String, v.UTF8String);
+    const char *err = _mv2 ? rb_meanvc2_last_error(_mv2) : "no model";
+    if (rc == 1) _voice = [v copy];
+    [_engLock unlock];
+    rb_flog(@"通话中热切音色 %@ → %@ 结果=%d 耗时=%.1fms err=%s",
+            oldVoice.length ? oldVoice : @"-", v, rc,
+            (CFAbsoluteTimeGetCurrent() - t0) * 1000.0,
+            err && err[0] ? err : "-");
+    return rc == 1;
+  }
+}
 
 - (NSString *)modelsDir {
   if (_modelsDir) return _modelsDir;

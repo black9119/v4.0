@@ -374,7 +374,7 @@ static bool ortSessionCreate(rb_meanvc2 *c, const std::string &path,
   return true;
 }
 
-static bool loadSpeaker(rb_meanvc2 *c, const char *modelsDir, const char *voiceId) {
+static bool readSpeaker(rb_meanvc2 *c, const char *modelsDir, const char *voiceId, float *dst) {
   std::string id = voiceId ? voiceId : "";
   if (id.rfind("mv_", 0) == 0) id = id.substr(3);
   if (id.empty()) {
@@ -406,8 +406,12 @@ static bool loadSpeaker(rb_meanvc2 *c, const char *modelsDir, const char *voiceI
     setErr(c, "speaker vector all zero: %s", path.c_str());
     return false;
   }
-  memcpy(c->spk, tmp, sizeof(c->spk));
+  memcpy(dst, tmp, 256 * sizeof(float));
   return true;
+}
+
+static bool loadSpeaker(rb_meanvc2 *c, const char *modelsDir, const char *voiceId) {
+  return readSpeaker(c, modelsDir, voiceId, c->spk);
 }
 
 static inline uint64_t condTotal(const rb_meanvc2 *c) {
@@ -1018,6 +1022,21 @@ rb_meanvc2 *rb_meanvc2_create(const char *modelsDir, const char *voiceId) {
   c->lastErr[0] = 0;
   c->ready = 1;
   return c;
+}
+
+int rb_meanvc2_set_speaker(rb_meanvc2 *ctx, const char *modelsDir, const char *voiceId) {
+  if (!ctx || !ctx->ready || ctx->failed) return 0;
+  if (!modelsDir || !*modelsDir) return 0;
+  float tmp[256];
+  if (!readSpeaker(ctx, modelsDir, voiceId, tmp)) return 0;
+  memcpy(ctx->spk, tmp, sizeof(ctx->spk));
+  // 换音色后丢掉旧音色的 DiT 注意力缓存，避免旧音色在 KV cache 里残留；
+  // content/fbank/cond/vocoder 的流式状态保留，下一块（约 120ms）即用新声纹。
+  ctx->kCache.clear();
+  ctx->vCache.clear();
+  ctx->cacheLen = 0;
+  ctx->lastErr[0] = 0;
+  return 1;
 }
 
 int rb_meanvc2_process(rb_meanvc2 *ctx, const float *in48, int frames,

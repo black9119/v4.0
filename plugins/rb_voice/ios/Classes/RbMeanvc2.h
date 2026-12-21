@@ -60,6 +60,11 @@ void rb_meanvc2_destroy(rb_meanvc2 *ctx);
 /// 输出增益（默认 1.0；在 16k→48k 插值后乘）
 void rb_meanvc2_set_gain(rb_meanvc2 *ctx, float gain);
 
+/// 通话中热切音色：只读取并替换 256 维声纹，清空 DiT KV cache，
+/// 不重建 ONNX 会话、不打断 content/fbank 流。返回 1 成功，0 失败。
+/// 调用方必须和 rb_meanvc2_process 互斥（原生侧用 _engLock 串行化）。
+int rb_meanvc2_set_speaker(rb_meanvc2 *ctx, const char *modelsDir, const char *voiceId);
+
 /// 推理耗时统计（毫秒），blocks 为 process 调用次数
 void rb_meanvc2_stats(rb_meanvc2 *ctx, double *avgMs, double *maxMs, int *blocks);
 void rb_meanvc2_reset_stats(rb_meanvc2 *ctx);

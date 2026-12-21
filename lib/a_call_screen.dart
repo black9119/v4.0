@@ -3,6 +3,7 @@ import 'dart:ui' show FontFeature;
 
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
+import 'package:rb_voice/rb_voice.dart';
 import 'package:zego_express_engine/zego_express_engine.dart';
 
 import 'audio_manager.dart';
@@ -57,6 +58,10 @@ class _ACallScreenState extends State<ACallScreen> {
     _zego.onCommandReceived = _onCommand;
     try {
       await _zego.loginRoom('A_User');
+      if (_ended) return;
+      // Zego 音频会话初始化完成后再播回铃音，避免 init 的会话切换把铃声掐掉；
+      // B 接听、拒接、挂断或超时后停止
+      unawaited(AudioManager().startRingback());
       await _zego.send(<String, dynamic>{
         'type': 'invite',
         'number': widget.number,
@@ -87,9 +92,7 @@ class _ACallScreenState extends State<ACallScreen> {
       _ringTimer?.cancel();
       _startTimer();
       if (mounted) setState(() {});
-      _zego.startPublish(); // 对方接听：推自己的麦克风流
-      _zego.send(<String, dynamic>{'type': 'start_timer'});
-      Globals.updateCallRecord(widget.recordId, answered: true);
+      unawaited(_beginTalking());
     } else if (type == 'hangup' || type == 'reject') {
       _finish(playBusy: true);
     }
@@ -100,6 +103,25 @@ class _ACallScreenState extends State<ACallScreen> {
       AudioManager().playSound(action);
     } else if (action == 'stop') {
       AudioManager().stop();
+    }
+  }
+
+  /// B 端接听后：先停回铃音并把音频会话抢回通话模式，再开始推流。
+  /// audioplayers 停铃声会把会话一起关掉，若不先 reassert，A 端会听不到 B。
+  Future<void> _beginTalking() async {
+    try {
+      await AudioManager().stop();
+      await Future<void>.delayed(const Duration(milliseconds: 120));
+      if (_ended) return;
+      try {
+        await RbVoice.instance.reassertSession();
+      } catch (_) {}
+      if (_ended) return;
+      unawaited(_zego.startPublish()); // 对方接听：推自己的麦克风流
+      unawaited(_zego.send(<String, dynamic>{'type': 'start_timer'}));
+      unawaited(Globals.updateCallRecord(widget.recordId, answered: true));
+    } catch (e) {
+      debugPrint('[A] 接听后启动通话失败: $e');
     }
   }
 
@@ -135,6 +157,7 @@ class _ACallScreenState extends State<ACallScreen> {
     _ended = true;
     _timer?.cancel();
     _ringTimer?.cancel();
+    await AudioManager().stop(); // 先掐掉回铃音，再走挂断/忙音
     await Globals.updateCallRecord(
       widget.recordId,
       duration: _seconds,
