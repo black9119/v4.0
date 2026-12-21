@@ -934,9 +934,9 @@ int rb_meanvc2_platform_supported(void) {
 #ifdef __APPLE__
   static int cached = -1;
   if (cached >= 0) return cached;
-  BOOL ok = NO;
-  if (@available(iOS 18.0, *)) ok = YES;
-  cached = ok ? 1 : 0;
+  int ok = 0;
+  if (@available(iOS 18.0, *)) ok = 1;
+  cached = ok;
   return cached;
 #else
   return 1;
