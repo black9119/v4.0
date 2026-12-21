@@ -16,5 +16,5 @@ Pod::Spec.new do |s|
   s.frameworks       = 'AVFoundation', 'AudioToolbox', 'CoreAudio', 'Accelerate', 'CoreML', 'CoreFoundation', 'CoreGraphics', 'Network'
   s.libraries        = 'c++'
   s.requires_arc     = true
-  s.pod_target_xcconfig = { 'DEFINES_MODULE' => 'YES' }
+  s.pod_target_xcconfig = { 'DEFINES_MODULE' => 'YES', 'CLANG_CXX_LANGUAGE_STANDARD' => 'c++17' }
 end
