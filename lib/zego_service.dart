@@ -76,6 +76,9 @@ class ZegoService {
   /// 以前只在 debugPrint 里打，界面上完全看不出来，用户会以为「变声没效果」。
   String? voiceFallbackReason;
 
+  /// MeanVC2 模型加载失败：不再降级原声，由 B 端直接挂断本通。
+  bool voiceModelLoadFailed = false;
+
   Future<void> init() async {
     if (_initialized) return;
     final ZegoEngineProfile profile = ZegoEngineProfile(
@@ -347,6 +350,7 @@ class ZegoService {
   Future<void> startPublish() async {
     if (_publishing || _userId.isEmpty) return;
     final int pubGen = ++_publishGen;
+    voiceModelLoadFailed = false;
     final String streamId = '${Globals.zegoRoomId}_$_userId';
     _streamId = streamId;
     try {
@@ -427,6 +431,16 @@ class ZegoService {
         if (pubGen != _publishGen) {
           RbVoice.instance.logf('Zego: 推流启动期间已挂断，放弃本通（清理采集）');
           if (_customCapture || _inlineCapture) await _stopNativeCapture();
+          return;
+        }
+        if (voiceModelLoadFailed) {
+          RbVoice.instance.logf('Zego: MeanVC2 模型加载失败，放弃推流（B 端直接挂断）');
+          diagStage = '变声失败';
+          if (_customCapture || _inlineCapture) await _stopNativeCapture();
+          try {
+            await ZegoExpressEngine.instance.muteMicrophone(true);
+            await ZegoExpressEngine.instance.enableAudioCaptureDevice(false);
+          } catch (_) {}
           return;
         }
       } else {
@@ -638,10 +652,34 @@ class ZegoService {
 
   // ==================== 2.0 原生变声（自定义采集 + WSOLA） ====================
 
+  /// 当前 Globals.voiceModel 指定的 MeanVC2 模型是否已真正装载成功。
+  Future<bool> _isVoiceModelReady() async {
+    if (Globals.voiceModel.isEmpty) return true;
+    try {
+      final Map<String, dynamic> info = await RbVoice.instance.audioInfo();
+      final dynamic ready = info['voiceReady'];
+      return ready is num && ready.toInt() == 1;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// 准备回退：停掉残留原生采集，并在模型加载失败时直接把麦克风关干净。
+  Future<void> _stopCaptureForModelFailure() async {
+    try {
+      await RbVoice.instance.stop();
+    } catch (_) {}
+    try {
+      await ZegoExpressEngine.instance.muteMicrophone(true);
+      await ZegoExpressEngine.instance.enableAudioCaptureDevice(false);
+    } catch (_) {}
+  }
+
   /// 起原生采集并把处理后的 PCM 喂回 Zego
   Future<void> _startNativeCapture() async {
     final int gen = _publishGen;
     voiceFallbackReason = null;
+    voiceModelLoadFailed = false;
     // 端侧变声（MeanVC2，跑在 ONNX Runtime 上）只面向 iOS 18 及以上；
     // 不支持的系统直接走 Zego 自带麦克风，少一层采集引擎。
     bool osSupportsVoice = false;
@@ -729,9 +767,20 @@ class ZegoService {
       await RbVoice.instance.setSidetone(
           on: Globals.sidetoneEnabled, volume: Globals.sidetoneVolume);
       if (_nativeSampleRate <= 0) {
-        // 自己的采集没起来，回退 Zego 自带麦克风，至少能通话
+        // 自己的采集没起来：MeanVC2 模型加载失败时不再降级原声，交给 B 端直接挂断；
+        // 其余非模型故障才回退 Zego 自带麦克风，至少能通话。
         _customCapture = false;
-        voiceFallbackReason = '变声引擎没启动（模型未就绪或采集启动失败），这一通是原声';
+        final bool modelFailed = Globals.useNativeVoice &&
+            Globals.voiceModel.isNotEmpty &&
+            !(await _isVoiceModelReady());
+        if (modelFailed) {
+          voiceModelLoadFailed = true;
+          voiceFallbackReason = null;
+          await _stopCaptureForModelFailure();
+          RbVoice.instance.logf('MeanVC2 模型加载失败，不回退原声，由 B 端直接挂断');
+          return;
+        }
+        voiceFallbackReason = '变声引擎没启动（采集启动失败），这一通是原声';
         debugPrint('[RbVoice] 采集没起来，回退 Zego 自带麦克风');
         RbVoice.instance.logf('采集没起来，回退 Zego 自带麦克风');
         // 原生采集没起来，先停掉残留引擎，避免和 Zego 自带麦抢音频会话
@@ -751,6 +800,17 @@ class ZegoService {
       debugPrint('[RbVoice] 采集启动 rate=$_nativeSampleRate voice=${Globals.voiceModel} inline=true');
     } catch (e) {
       _customCapture = false;
+      final bool modelFailed = Globals.useNativeVoice &&
+          Globals.voiceModel.isNotEmpty &&
+          !(await _isVoiceModelReady());
+      if (modelFailed) {
+        voiceModelLoadFailed = true;
+        voiceFallbackReason = null;
+        await _stopCaptureForModelFailure();
+        debugPrint('[RbVoice] MeanVC2 模型加载异常: $e，B 端直接挂断');
+        RbVoice.instance.logf('MeanVC2 模型加载异常: $e，不回退原声，由 B 端直接挂断');
+        return;
+      }
       voiceFallbackReason = '变声引擎启动异常（$e），这一通是原声';
       debugPrint('[RbVoice] 采集启动失败: $e');
       RbVoice.instance.logf('采集启动失败: $e，回退原声');

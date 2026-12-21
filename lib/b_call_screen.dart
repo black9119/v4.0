@@ -173,6 +173,20 @@ class _BCallScreenState extends State<BCallScreen> {
       RbVoice.instance.logf('接听：已发出 accept，开始推流');
       await _zego.startPublish(); // 推自己的麦克风流
       if (!_acceptStillValid(token)) return;
+      if (_zego.voiceModelLoadFailed) {
+        RbVoice.instance.logf('接听：MeanVC2 模型加载失败，B 端直接挂断');
+        await _hangUp();
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(
+              content: Text('MeanVC2 模型加载失败，已挂断'),
+              duration: Duration(seconds: 5),
+              backgroundColor: Color(0xFFB3261E),
+            ),
+          );
+        }
+        return;
+      }
       RbVoice.instance.logf('接听：推流流程结束');
       // 变声链路没起来时明确提示，避免「对象说完全没变声」而这边毫不知情
       final String? fallback = _zego.voiceFallbackReason;
@@ -221,7 +235,10 @@ class _BCallScreenState extends State<BCallScreen> {
       await _zego.stopPublish();
       // 通话中选的新音色/原声不会当场切引擎（界面已提示下一通生效），挂断后
       // 立刻把原生侧模型对齐到 Globals.voiceModel：原声则释放模型，换角则预装。
-      RbVoice.instance.preload(Globals.voiceModel);
+      // 模型加载失败直接挂断时不再重复装一遍坏模型。
+      if (!_zego.voiceModelLoadFailed) {
+        RbVoice.instance.preload(Globals.voiceModel);
+      }
       if (recordId.isNotEmpty) {
         await Globals.updateCallRecord(
           recordId,
