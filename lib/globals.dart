@@ -214,6 +214,12 @@ class Globals {
     <String>['mv_chenzhen', '陈震'],
     <String>['mv_zhangyimou', '张艺谋'],
     <String>['mv_liangjingru', '梁静茹'],
+    <String>['mv_wangxinling', '王心凌'],
+    <String>['mv_haixia', '海霞'],
+    <String>['mv_hejiong', '何炅'],
+    <String>['mv_sabeining', '撒贝宁'],
+    <String>['mv_zhoutao', '周涛'],
+    <String>['mv_dongqing', '董卿'],
   ];
 
   /// v40：通话免提（扬声器）状态。A/B 端共享，接听推流后按这个状态重设路由，
