@@ -1,6 +1,6 @@
 #import "RbVoicePlugin.h"
 
-#import "RbLlvc.h"
+#import "RbMeanvc2.h"
 #import "rb_wsola.h"
 #import "rb_ns.h"
 
@@ -21,10 +21,9 @@
 #import <objc/runtime.h>
 
 #define RB_FRAME_OUT 960 // 20ms @48k，Zego 自定义采集的标准帧长
-#define RB_WORK_CHUNK 4800
-/// LLVC 预灌水位：80ms @48k。原来 120ms，实测 RTF 平均 0.25、偶尔峰值 240ms，
-/// 120+100 两层缓冲叠起来通话延迟太明显，压到 80ms 仍然扛得住常规抖动。
-#define RB_LLVC_PRIME 3840
+#define RB_WORK_CHUNK 960
+/// MeanVC2 流式引擎自带约 230ms 算法缓冲，延迟线只再垫 60ms 抹平推理抖动。
+#define RB_MEANVC2_MAX_DELAY 11520
 
 // ---------------- 落盘日志（闪退后还能捞回来） ----------------
 // 真机闪退时 syslog 常常来不及抓，所以同时写一份到沙盒
@@ -116,29 +115,29 @@ static int rb_perm_int(void) {
   double _pitch;
   int16_t *_in16;
   int16_t *_out16;
-  float *_nsBuf;        // 降噪后的浮点帧，WSOLA / LLVC 共用
+  float *_nsBuf;        // 降噪后的浮点帧，WSOLA / MeanVC2 共用
   rb_ns *_ns;           // 降噪上下文：升调会把底噪一起抬起来，必须先在源头压掉
   int _nsOn;
   int _nsLevel;
   int _cap;
   int _sampleRate;
 
-  // ---- LLVC 端侧变声（音色 id 以 ll_ 开头时走这条，26ms 一块、约 35ms 延迟）----
-  rb_llvc *_llvc;
-  BOOL _llvcReady;
+  // ---- MeanVC2 端侧变声（音色 id 以 mv_ 开头时走这条，120ms 流式块）----
+  rb_meanvc2 *_mv2;
+  BOOL _mv2Ready;
   /// 预灌完成标记：没攒够缓冲前只喂不吃，避免一上来就断
-  BOOL _llvcPrimed;
+  BOOL _mv2Primed;
   /// 上次打性能日志时的块数，每 128 块（约 3.3 秒）打一次
-  int _llvcLoggedBlocks;
+  int _mv2LoggedBlocks;
   /// 运行期增益覆盖（0=用模型自带的：16k 1.30 / 24k 1.10）
-  float _llvcGain;
+  float _mv2Gain;
   /// 采集电平累计（每 3 秒结算一次）
   double _inSumSq;
   int _inN;
-  /// LLVC 输出电平累计（跟着 3.3 秒那行一起结算）
+  /// MeanVC2 输出电平累计（跟着 3.3 秒那行一起结算）
   double _outSumSq;
   int _outN;
-  /// LLVC 输入电平归一增益（慢速，约 2 秒时间常数）
+  /// MeanVC2 输入电平归一增益（慢速，约 2 秒时间常数）
   double _agcGain;
   /// 是否启用系统 VPIO（AEC）。关掉就等于放弃回声消除，但能换回正常播放。
   BOOL _vpioWanted;
@@ -189,7 +188,7 @@ static int rb_perm_int(void) {
   double _zOutGain;      // 变声输出电平归一目标增益（块级）
   double _zOutGainSm;    // 逐样本平滑后的实际增益（防止增益台阶变成"电流声"）
   // v32：输入能量门控。真机日志（B 端 iPhone XR / v21）证明：采集电平 -58 dBFS
-  // （几乎静音）时 LLVC 输出仍有 -43 dBFS，再叠上 3.5 倍归一增益，推给 Zego 的
+  // （几乎静音）时 MeanVC2 输出仍有 -43 dBFS，再叠上 3.5 倍归一增益，推给 Zego 的
   // 能量被记成"上行声浪 43.7" —— 对方听到的就是变声器自己在喘气/沙沙电流。
   double _zInRmsSm;      // 输入原始 RMS（乘输入增益之前）的平滑值
   double _zGateSm;       // 逐样本平滑后的门值 0~1
@@ -265,7 +264,7 @@ static int rb_perm_int(void) {
     }
     _pitch = pitch ? pitch.doubleValue : 8.0;
     if ([voice isKindOfClass:[NSString class]]) _voice = [voice copy];
-    if (!rb_llvc_platform_supported()) {
+    if (!rb_meanvc2_platform_supported()) {
       rb_flog(@"enable：本机不支持端侧变声，不启采集引擎，直接返回 0（Dart 侧走 Zego 自带麦）");
       result(@(0));
       return;
@@ -311,11 +310,11 @@ static int rb_perm_int(void) {
     dispatch_async(_workQueue, ^{
       [self switchVoice:voice];
       dispatch_async(dispatch_get_main_queue(), ^{
-        result(self->_llvcReady ? @1 : @0);
+        result(self->_mv2Ready ? @1 : @0);
       });
     });
-  } else if ([call.method isEqualToString:@"llvcAvailable"]) {
-    result(@(rb_llvc_platform_supported() ? 1 : 0));
+  } else if ([call.method isEqualToString:@"meanvcAvailable"]) {
+    result(@(rb_meanvc2_platform_supported() ? 1 : 0));
   } else if ([call.method isEqualToString:@"preload"]) {
     // 进页面/选音色时就把模型编译好，接听那一刻直接开采集出声，不再现编译
     NSString *voice = @"";
@@ -326,7 +325,7 @@ static int rb_perm_int(void) {
     dispatch_async(_workQueue, ^{
       [self switchVoice:voice];
       dispatch_async(dispatch_get_main_queue(), ^{
-        result(self->_llvcReady ? @1 : @0);
+        result(self->_mv2Ready ? @1 : @0);
       });
     });
   } else if ([call.method isEqualToString:@"setDenoise"]) {
@@ -377,10 +376,11 @@ static int rb_perm_int(void) {
       g = ((NSDictionary *)call.arguments)[@"gain"];
     }
     if (g && g.floatValue > 0.1f && g.floatValue < 4.0f) {
-      _llvcGain = g.floatValue;
-      rb_llvc *ctx = _llvc;
-      if (ctx) rb_llvc_set_gain(ctx, _llvcGain);
-      rb_flog(@"LLVC 增益设为 %.2f", _llvcGain);
+      _mv2Gain = g.floatValue;
+      [_engLock lock];
+      if (_mv2) rb_meanvc2_set_gain(_mv2, _mv2Gain);
+      [_engLock unlock];
+      rb_flog(@"MeanVC2 增益设为 %.2f", _mv2Gain);
     }
     result(nil);
   } else if ([call.method isEqualToString:@"playProbe"]) {
@@ -389,7 +389,7 @@ static int rb_perm_int(void) {
   } else if ([call.method isEqualToString:@"reassertSession"]) {
     // 本机不跑自己的采集（iOS 12）时，会话完全归 Zego 管，这里不能插手：
     // 一 setActive 就把 Zego 的输出单元拆了。
-    if (!rb_llvc_platform_supported()) {
+    if (!rb_meanvc2_platform_supported()) {
       rb_flog(@"reassertSession 跳过：本机不是端侧变声平台，会话归 Zego 管");
       result(nil);
       return;
@@ -483,7 +483,7 @@ static int rb_perm_int(void) {
     }
     if ([prePitch isKindOfClass:[NSNumber class]]) _pitch = prePitch.doubleValue;
     if ([preVpio isKindOfClass:[NSNumber class]]) _vpioWanted = preVpio.boolValue;
-    if (!rb_llvc_platform_supported()) {
+    if (!rb_meanvc2_platform_supported()) {
       // 低版本（iOS 12）不再起我们自己的采集引擎。
       // 真机证据：A 端起引擎后，(1) 4800 帧踩爆 WSOLA 缓冲直接 SIGSEGV；
       // (2) 引擎是全双工，占住输出通道，Zego 的远端播放出不来，右侧声浪恒 0.0；
@@ -502,7 +502,7 @@ static int rb_perm_int(void) {
       rb_flog(@"prewarm：inline 模式，只预装模型，不启 AVAudioEngine");
       dispatch_async(_workQueue, ^{
         [self switchVoice:self->_voice];
-        int ready = self->_llvcReady ? 1 : 0;
+        int ready = self->_mv2Ready ? 1 : 0;
         rb_flog(@"prewarm：inline 模型就绪=%d 音色=%@", ready,
                 self->_voice.length ? self->_voice : @"-");
         dispatch_async(dispatch_get_main_queue(), ^{ result(@(48000)); });
@@ -529,7 +529,7 @@ static int rb_perm_int(void) {
       @"volume" : @(as.outputVolume),
       @"engineRunning" : @(_running && _engine.isRunning),
       @"engineRate" : @(inFmt ? (int)inFmt.sampleRate : 0),
-      @"voiceReady" : @(_llvcReady ? 1 : 0),
+      @"voiceReady" : @(_mv2Ready ? 1 : 0),
       @"sidetone" : @(_sidetoneOn ? 1 : 0),
     });
   } else if ([call.method isEqualToString:@"stop"]) {
@@ -545,73 +545,6 @@ static int rb_perm_int(void) {
 }
 
 // ---------------- 模型目录与音色切换 ----------------
-
-/// 每个音色槽位的目标基频（Hz）。
-/// LLVC 是掩码式 VC，输出 F0 等于输入 F0（实测教师给 115/145/176Hz 都拉不动），
-/// 所以年龄/性别的音高层级只能靠 rb_llvc_set_target_hz 这一级移调来给：
-/// 模型负责音色，基频在这里定，七个槽位才真的听得出来是七个人。
-/// 0 = 不移调（真声级就是官方模型的原始输出）。
-/// v45 批量音色 id 形如 ll_x_m098 / ll_x_of300：
-/// 前缀 m/f/om/of 决定复用哪个模型，末尾三位数字就是目标基频。
-/// 把 id 解析成 (模型别名, 目标基频)，解析不出来返回 NO。
-static BOOL rb_voice_parse_v45(NSString *voice, NSString **alias, float *hz) {
-  if (![voice hasPrefix:@"ll_x_"]) return NO;
-  NSString *body = [voice substringFromIndex:5];   // 例如 m098 / of300
-  if (body.length < 4) return NO;
-  NSString *letters = [body substringToIndex:body.length - 3];
-  NSString *digits = [body substringFromIndex:body.length - 3];
-  for (NSInteger i = 0; i < (NSInteger)digits.length; i++) {
-    unichar ch = [digits characterAtIndex:i];
-    if (ch < '0' || ch > '9') return NO;
-  }
-  float v = (float)[digits integerValue];
-  if (v < 65.0f || v > 400.0f) return NO;
-  NSString *a = nil;
-  if ([letters isEqualToString:@"om"]) a = @"old_male";
-  else if ([letters isEqualToString:@"of"]) a = @"old_female";
-  else if ([letters isEqualToString:@"m"]) a = @"mid_male";
-  else if ([letters isEqualToString:@"f"]) a = @"mid_female";
-  if (!a) return NO;
-  if (alias) *alias = a;
-  if (hz) *hz = v;
-  return YES;
-}
-
-/// v46 真训练音色 id 形如 ll_nm_173_590 / ll_nf_296_c13：
-/// 「ll_n」+ 性别 m/f + 「_」+ 三位目标基频 + 「_」+ 来源标签。
-/// 模型文件按 id 去掉 ll_ 前缀命名（llvc_nm_173_590_16k.onnx），
-/// 目标基频仍由这一层解析后交给 WSOLA，模型本身只负责音色。
-static BOOL rb_voice_parse_real(NSString *voice, float *hz) {
-  if (![voice hasPrefix:@"ll_nm_"] && ![voice hasPrefix:@"ll_nf_"]) return NO;
-  NSString *body = [voice substringFromIndex:6];   // 例如 173_590 / 296_c13
-  if (body.length < 3) return NO;
-  NSString *digits = [body substringToIndex:3];
-  for (NSInteger i = 0; i < 3; i++) {
-    unichar ch = [digits characterAtIndex:i];
-    if (ch < '0' || ch > '9') return NO;
-  }
-  float v = (float)[digits integerValue];
-  if (v < 65.0f || v > 400.0f) return NO;
-  if (hz) *hz = v;
-  return YES;
-}
-
-static float rb_voice_target_hz(NSString *voice) {
-  if (![voice isKindOfClass:[NSString class]] || voice.length == 0) return 0.0f;
-  if ([voice isEqualToString:@"ll_youth_male"])   return 175.0f;
-  if ([voice isEqualToString:@"ll_mid_male"])     return 145.0f;
-  if ([voice isEqualToString:@"ll_old_male"])     return 118.0f;
-  if ([voice isEqualToString:@"ll_youth_female"]) return 265.0f;
-  if ([voice isEqualToString:@"ll_mid_female"])   return 215.0f;
-  if ([voice isEqualToString:@"ll_old_female"])   return 180.0f;
-  {
-    float hz = 0.0f;
-    if (rb_voice_parse_v45(voice, NULL, &hz)) return hz;
-    if (rb_voice_parse_real(voice, &hz)) return hz;
-  }
-  // 真声级、以及任何自定义热加载模型：保持原样，不叠加移调
-  return 0.0f;
-}
 
 - (NSString *)modelsDir {
   if (_modelsDir) return _modelsDir;
@@ -629,17 +562,16 @@ static float rb_voice_target_hz(NSString *voice) {
 - (void)switchVoice:(NSString *)voice {
   NSString *v = voice ?: @"";
   @synchronized(self) {
-    // 同一个音色已经装载成功就直接复用，避免接听时又编译一遍 230MB 模型
+    // 同一个音色已经装载成功就直接复用，避免接听时又编译一遍 103MB 模型
     BOOL same = [_voice isEqualToString:v];
-    if (v.length > 0 && same && (_llvcReady && _llvc)) return;
+    if (v.length > 0 && same && (_mv2Ready && _mv2)) return;
     // 先摘掉指针再销毁，音频线程/推理线程不会再摸到已释放的上下文
-    rb_llvc *oldLlvc = _llvc;
-    // 置空 + 销毁必须在引擎锁里：推理线程此刻可能正拿着这个指针跑一块
+    rb_meanvc2 *oldMv2 = _mv2;
     [_engLock lock];
-    _llvc = NULL;
-    _llvcReady = NO;
-    _llvcPrimed = NO;
-    if (oldLlvc) rb_llvc_destroy(oldLlvc);
+    _mv2 = NULL;
+    _mv2Ready = NO;
+    _mv2Primed = NO;
+    if (oldMv2) rb_meanvc2_destroy(oldMv2);
     [_engLock unlock];
     _voice = [v copy];
     if (_voice.length == 0) return;
@@ -647,128 +579,73 @@ static float rb_voice_target_hz(NSString *voice) {
     _workMsTotal = 0;
     _workBlocks = 0;
 
-    // 音色 id 以 ll_ 开头 = 走 LLVC（神经声码器转换，26ms 一块）。
-    if ([_voice hasPrefix:@"ll_"]) {
-      if (!rb_llvc_platform_supported()) {
-        rb_flog(@"本机系统 %@ 不支持 LLVC（需要 iOS 18+），这一通回退 WSOLA 变调",
-                [UIDevice currentDevice].systemVersion);
-        return;
-      }
-      if (_sampleRate > 0 && _sampleRate != 48000) {
-        rb_flog(@"采集采样率 %d 不是 48000，LLVC 会走音，这一通回退 WSOLA", _sampleRate);
-        return;
-      }
-      NSString *path = [self llvcModelPathForVoice:_voice];
-      if (path.length == 0) {
-        rb_flog(@"LLVC 音色 %@ 找不到模型文件，回退 WSOLA", _voice);
-        return;
-      }
-      rb_flog(@"开始装载 LLVC 音色 %@ ← %@", _voice, path.lastPathComponent);
-      CFAbsoluteTime _tLoad = CFAbsoluteTimeGetCurrent();
-      _llvc = rb_llvc_create(path.UTF8String);
-      _llvcReady = (_llvc && rb_llvc_is_ready(_llvc)) ? YES : NO;
-      rb_flog(@"LLVC 装载耗时 %.0fms（%@，%.1fMB）",
-              (CFAbsoluteTimeGetCurrent() - _tLoad) * 1000.0, path.lastPathComponent,
-              [[[NSFileManager defaultManager] attributesOfItemAtPath:path error:nil][NSFileSize]
-                  doubleValue] / 1048576.0);
-      _llvcPrimed = NO;
-      _llvcLoggedBlocks = 0;
-      // 通话中调过的增益要能续上，否则换一次音色就被模型默认值盖回去
-      if (_llvc && _llvcGain > 0.1f) rb_llvc_set_gain(_llvc, _llvcGain);
-      // 音高层级由槽位决定：模型只换音色，F0 在这一级被拉到目标值
-      if (_llvc) {
-        float hz = rb_voice_target_hz(voice);
-        rb_llvc_set_target_hz(_llvc, hz);
-        rb_flog(@"LLVC 音色 %@ 目标基频 %.0fHz", voice, hz);
-      }
-      rb_log_footprint([NSString stringWithFormat:@"装载LLVC %@ 后", v]);
-      rb_flog(@"LLVC 音色 %@ 装载结果=%d", _voice, (int)_llvcReady);
+    if (![_voice hasPrefix:@"mv_"]) {
+      rb_flog(@"音色 %@ 不是 MeanVC2 音色（需要 mv_ 前缀），不装载模型", _voice);
       return;
     }
-
-    rb_flog(@"音色 %@ 不是 LLVC 音色（需要 ll_ 前缀），不装载模型", _voice);
+    if (!rb_meanvc2_platform_supported()) {
+      rb_flog(@"本机系统 %@ 不支持 MeanVC2（需要 iOS 18+）", [UIDevice currentDevice].systemVersion);
+      return;
+    }
+    NSString *dir = [self meanvc2ModelsDir];
+    if (dir.length == 0) {
+      rb_flog(@"MeanVC2 模型目录找不到（assets/meanvc2 或 Documents/rvc/meanvc2）");
+      return;
+    }
+    rb_flog(@"开始装载 MeanVC2 音色 %@ ← %@", _voice, dir);
+    CFAbsoluteTime _tLoad = CFAbsoluteTimeGetCurrent();
+    _mv2 = rb_meanvc2_create(dir.UTF8String, _voice.UTF8String);
+    _mv2Ready = (_mv2 && rb_meanvc2_is_ready(_mv2)) ? YES : NO;
+    const char *err = _mv2 ? rb_meanvc2_last_error(_mv2) : "alloc failed";
+    rb_flog(@"MeanVC2 装载耗时 %.0fms 结果=%d err=%s",
+            (CFAbsoluteTimeGetCurrent() - _tLoad) * 1000.0, (int)_mv2Ready,
+            err && err[0] ? err : "-");
+    _mv2Primed = NO;
+    _mv2LoggedBlocks = 0;
+    // 通话前调过的增益要能续上
+    if (_mv2 && _mv2Gain > 0.1f) rb_meanvc2_set_gain(_mv2, _mv2Gain);
+    rb_log_footprint([NSString stringWithFormat:@"装载MeanVC2 %@ 后", v]);
   }
 }
 
-/// LLVC 模型路径解析。优先级：
-///   1. 沙盒 Documents/rvc/<voice>.onnx         （用 AFC/文件 App 自己塞的，方便换音色不重装）
-///   2. 沙盒 Documents/rvc/llvc_<short>_24k.onnx（有就优先）→ 再看 _16k.onnx
-///   3. 包内 flutter_assets/assets/llvc/llvc_<short>_24k.onnx → 再看 _16k.onnx
-/// 音色 id 形如 ll_f8312，short 即 f8312。
-///
-/// 坑：Flutter 3.x 之后 flutter_assets 不再放 Runner.app 根目录，而是塞进
-/// Runner.app/Frameworks/App.framework/flutter_assets，mainBundle 上
-/// pathForResource:inDirectory:@"flutter_assets/…" 永远返回 nil（真机日志
-/// "LLVC 音色 ll_f8312 找不到模型文件，回退 WSOLA" 就是这个）。所以这里把
-/// 旧布局、新布局、App.framework 的 bundle 三种都试一遍，最后再全包递归兜底。
-/// LLVC 模型路径解析。优先级：
-///   1. 沙盒 Documents/rvc/<voice>.onnx         （用 AFC/文件 App 自己塞的，方便换音色不重装）
-///   2. 沙盒 Documents/rvc/llvc_<short>_24k.onnx（有就优先）→ 再看 _16k.onnx
-///   3. 包内 flutter_assets/assets/llvc/llvc_<short>_24k.onnx → 再看 _16k.onnx
-/// 音色 id 形如 ll_f8312，short 即 f8312。
-///
-/// 坑：Flutter 3.x 之后 flutter_assets 不再放 Runner.app 根目录，而是塞进
-/// Runner.app/Frameworks/App.framework/flutter_assets，mainBundle 上
-/// pathForResource:inDirectory:@"flutter_assets/…" 永远返回 nil（真机日志
-/// "LLVC 音色 ll_f8312 找不到模型文件，回退 WSOLA" 就是这个）。所以这里把
-/// 旧布局、新布局、App.framework 的 bundle 三种都试一遍，最后再全包递归兜底。
-
-- (NSString *)llvcModelPathForVoice:(NSString *)voice {
+/// MeanVC2 模型目录解析。目录内需要 content_160ms.onnx / dit_120ms.onnx / vocoder.onnx
+/// 以及 spk_<音色短名>.f32。优先级：
+///   1. 沙盒 Documents/rvc/meanvc2（放一套同名文件可热替换，不用重装）
+///   2. 包内 Flutter 3.x 实际布局 Frameworks/App.framework/flutter_assets/assets/meanvc2
+///   3. 旧布局 flutter_assets/assets/meanvc2 / FlutterViewController bundle
+///   4. 全包递归兜底找 content_160ms.onnx
+- (NSString *)meanvc2ModelsDir {
   NSFileManager *fm = [NSFileManager defaultManager];
-  NSString *dir = [self modelsDir];
-  NSString *a = [dir stringByAppendingPathComponent:[voice stringByAppendingString:@".onnx"]];
-  if ([fm fileExistsAtPath:a]) return a;
-  NSString *shortId = [voice hasPrefix:@"ll_"] ? [voice substringFromIndex:3] : voice;
-  // v45 批量音色只复用现有模型：ll_x_m098 → mid_male，ll_x_of300 → old_female
-  {
-    NSString *alias = nil;
-    if (rb_voice_parse_v45(voice, &alias, NULL)) shortId = alias;
-  }
-  // 24k 优先：原生侧按文件名里的 "_24k" 自动切到 chunk 624 / front 48 / 2 倍重采样，
-  // 所以这里只负责"有 24k 就用 24k，没有才回退 16k"，不用另开接口。
-  NSArray<NSString *> *files = @[
-    [NSString stringWithFormat:@"llvc_%@_24k.onnx", shortId],
-    [NSString stringWithFormat:@"llvc_%@_16k.onnx", shortId]
-  ];
+  NSString *sandbox = [[self modelsDir] stringByAppendingPathComponent:@"meanvc2"];
+  if ([fm fileExistsAtPath:[sandbox stringByAppendingPathComponent:@"content_160ms.onnx"]])
+    return sandbox;
 
   NSString *main = [NSBundle mainBundle].bundlePath;
   NSMutableArray<NSString *> *roots = [NSMutableArray array];
-  // 新布局（Flutter 3.x 实际用的这个）
-  [roots addObject:[main stringByAppendingPathComponent:@"Frameworks/App.framework/flutter_assets/assets/llvc"]];
-  // 旧布局
-  [roots addObject:[main stringByAppendingPathComponent:@"flutter_assets/assets/llvc"]];
-  // 直接问 FlutterViewController 所在的 bundle，版本再变也能跟上
+  [roots addObject:[main stringByAppendingPathComponent:@"Frameworks/App.framework/flutter_assets/assets/meanvc2"]];
+  [roots addObject:[main stringByAppendingPathComponent:@"flutter_assets/assets/meanvc2"]];
   Class fvc = NSClassFromString(@"FlutterViewController");
   if (fvc) {
     NSString *fw = [NSBundle bundleForClass:fvc].bundlePath;
-    if (fw.length) [roots addObject:[fw stringByAppendingPathComponent:@"flutter_assets/assets/llvc"]];
+    if (fw.length) [roots addObject:[fw stringByAppendingPathComponent:@"flutter_assets/assets/meanvc2"]];
   }
-
-  for (NSString *file in files) {
-    NSString *b = [dir stringByAppendingPathComponent:file];
-    if ([fm fileExistsAtPath:b]) return b;
-
-    for (NSString *r in roots) {
-      NSString *c = [r stringByAppendingPathComponent:file];
-      if ([fm fileExistsAtPath:c]) {
-        rb_flog(@"LLVC 模型命中 %@", c);
-        return c;
-      }
-    }
-
-    // 兜底：包内递归找同名文件（只在前面全落空时跑一次，代价可接受）
-    NSDirectoryEnumerator *en = [fm enumeratorAtPath:main];
-    NSInteger guard = 0;
-    for (NSString *rel in en) {
-      if (++guard > 20000) break;
-      if ([[rel lastPathComponent] isEqualToString:file]) {
-        NSString *full = [main stringByAppendingPathComponent:rel];
-        rb_flog(@"LLVC 模型递归命中 %@", full);
-        return full;
-      }
+  for (NSString *r in roots) {
+    if ([fm fileExistsAtPath:[r stringByAppendingPathComponent:@"content_160ms.onnx"]]) {
+      rb_flog(@"MeanVC2 模型命中 %@", r);
+      return r;
     }
   }
-  rb_flog(@"LLVC 模型四种路径全落空：%@（沙盒/新布局/旧布局/递归）", [files componentsJoinedByString:@","]);
+  NSDirectoryEnumerator *en = [fm enumeratorAtPath:main];
+  NSInteger guard = 0;
+  for (NSString *rel in en) {
+    if (++guard > 20000) break;
+    if ([[rel lastPathComponent] isEqualToString:@"content_160ms.onnx"]) {
+      NSString *dir = [[main stringByAppendingPathComponent:rel] stringByDeletingLastPathComponent];
+      rb_flog(@"MeanVC2 模型递归命中 %@", dir);
+      return dir;
+    }
+  }
+  rb_flog(@"MeanVC2 模型目录全落空（沙盒/新布局/旧布局/递归）");
   return nil;
 }
 
@@ -830,9 +707,9 @@ static float rb_voice_target_hz(NSString *voice) {
       _zCount = 0;
       _zPrevTail = 0.0f;
       _zWasUnderrun = YES;
-      if (_llvc) {
+      if (_mv2) {
         [_engLock lock];
-        rb_llvc_reset_ring(_llvc);
+        rb_meanvc2_reset_ring(_mv2);
         [_engLock unlock];
       }
     }
@@ -851,7 +728,7 @@ static float rb_voice_target_hz(NSString *voice) {
 }
 
 /// 会话采样率不是 48000 就重启一次会话换回来。
-/// 采集链路（尤其 LLVC 的 48k↔16k 重采样）是按 48k 写死的，跑在 44.1k 上
+/// 采集链路（48k↔16k 重采样）是按 48k 写死的，跑在 44.1k 上
 /// 音色会整体降 1.4 个半音，20ms 一帧也会变成 21.8ms。
 /// 只在起引擎前调用（Zego 还没推流），不会打断正在进行的通话。
 - (void)force48kIfNeeded {
@@ -897,7 +774,7 @@ static float rb_voice_target_hz(NSString *voice) {
   dispatch_resume(_sessionWatch);
 }
 
-/// 只拆采集/播放引擎，保留已装载的 LLVC/RVC 模型（重建后 switchVoice 会直接复用）
+/// 只拆采集/播放引擎，保留已装载的 MeanVC2/RVC 模型（重建后 switchVoice 会直接复用）
 - (void)teardownEngineKeepModel {
   if (_sessionWatch) {
     dispatch_source_cancel(_sessionWatch);
@@ -992,7 +869,7 @@ static float rb_voice_target_hz(NSString *voice) {
 // onProcessCapturedAudioData 回调里把 PCM 换成变声后的数据，
 // 整机只有 Zego 一套 IO，不存在抢。
 //
-// 回调在实时线程上，LLVC 一块要 22ms，不能在里面等，所以做一条延迟线：
+// 回调在实时线程上，MeanVC2 一块要 22ms，不能在里面等，所以做一条延迟线：
 // 回调只负责「塞进去 / 取出来」，推理在 _workQueue 上异步跑，_zDelay 抹平抖动。
 
 // ---- 运行时拿 Zego 引擎（不 import 头文件、不链接符号）----
@@ -1138,16 +1015,13 @@ static id rb_zego_process_config(int sampleRate, int channel) {
   _inN = 0;
   _outSumSq = 0.0;
   _outN = 0;
-  _llvcLoggedBlocks = 0;
+  _mv2LoggedBlocks = 0;
   _zCap = 48000; // 1 秒
   if (!_zRing) _zRing = (float *)calloc((size_t)_zCap, sizeof(float));
   _zRead = 0;
   _zCount = 0;
-  // 60ms 目标延迟：Llvc 每次产出 26ms，消费粒度 10ms，60ms 足够抹平抖动，
-  // 又不至于像原来 100ms 那样让通话明显"对不上嘴"。
-  // v33：为什么不再砍到 40ms —— 真机日志里 LLVC 单块峰值 47ms（平均 15.5ms），
-  // 40ms 的垫子连一次峰值都吃不下，会把 v22 好不容易消掉的断流"咔哒"重新引回来。
-  // 断流的听感代价（电流音）远大于 20ms 的延迟收益，所以基准保持 60ms。
+  // MeanVC2 120ms 预设内部按 120ms 块产出（约 160ms 一循环），
+  // 外面再垫 60ms 延迟线抹平推理抖动；断流时自动 +20ms 一档往上加。
   _zDelay = 2880;
   _zDelayBase = 2880;
   _zLastUnderrunAt = 0;
@@ -1176,6 +1050,16 @@ static id rb_zego_process_config(int sampleRate, int channel) {
   }
 
   [self switchVoice:_voice];
+  // 新一通从头开始：清掉上一通残留的积压样本与引擎流状态
+  @synchronized(self) {
+    _pendN = 0;
+    _pendDropped = 0;
+    _workMsTotal = 0;
+    _workBlocks = 0;
+  }
+  [_engLock lock];
+  if (_mv2) rb_meanvc2_reset(_mv2);
+  [_engLock unlock];
 
   _running = YES;
 
@@ -1238,9 +1122,9 @@ static id rb_zego_process_config(int sampleRate, int channel) {
       _zCount = 0;
       // 引擎内部还压着按旧采样率重采样出来的 ~80ms 数据，不清掉会在新格式下
       // 被当成新数据放出去（蓝牙耳机接通那一刻的"倍速/发飘"就是这么来的）。
-      if (_llvc) {
+      if (_mv2) {
         [_engLock lock];
-        rb_llvc_reset_ring(_llvc);
+        rb_meanvc2_reset_ring(_mv2);
         [_engLock unlock];
       }
     }
@@ -1318,7 +1202,7 @@ static id rb_zego_process_config(int sampleRate, int channel) {
     if (_zUnderrunEvents != _zUnderrunSeen) {
       _zUnderrunSeen = _zUnderrunEvents;
       _zLastUnderrunAt = now;
-      if (_zDelay < 5760) {
+      if (_zDelay < RB_MEANVC2_MAX_DELAY) {
         _zDelay += 960;
         rb_flog(@"inline：检测到断流(第%d次)，延迟线放宽到 %.0fms", _zUnderrunEvents,
                 _zDelay / 48.0);
@@ -1395,7 +1279,7 @@ static id rb_zego_process_config(int sampleRate, int channel) {
     src += (n - _zCap);
     n = _zCap;
   }
-  // 输出电平归一：LLVC 出来的电平天生偏低（真机实测 -33~-43 dBFS，
+  // 输出电平归一：MeanVC2 出来的电平天生偏低（真机实测 -33~-43 dBFS，
   // 比输入还低 10 dB 以上），直接推给 Zego，SDK 的 AGC 会一路追着往上拉，
   // 对方听到的就是"忽大忽小 + 发闷"。这里按块算 RMS，慢速往 -18 dBFS 靠。
   if (_zOutGain <= 0.0) _zOutGain = 1.0;
@@ -1403,7 +1287,7 @@ static id rb_zego_process_config(int sampleRate, int channel) {
   for (int i = 0; i < n; i++) rms += (double)src[i] * (double)src[i];
   rms = sqrt(rms / (double)n);
   // 只在真的有人声时往上调增益：静音块（低于 -50dBFS）不调，改为逐块往 1.0 回收，
-// 否则会把 LLVC 的残余底噪一路放大，听起来就是持续的"沙沙电流声"（v32 修正）。
+// 否则会把 MeanVC2 的残余底噪一路放大，听起来就是持续的"沙沙电流声"（v32 修正）。
   if (rms > 0.003) {
     double want = 0.125 / rms; // 目标 RMS 0.125 ≈ -18 dBFS
     if (want > 3.5) want = 3.5;
@@ -1424,8 +1308,8 @@ static id rb_zego_process_config(int sampleRate, int channel) {
     _zOutGain = _zOutGain * 0.9 + 1.0 * 0.1;
   }
 
-  // v32：输入能量门。人没说话时直接把 LLVC 的输出压到 0：
-  // LLVC 是 any-to-one 生成模型，静音喂进去也会"编"出一段似人声的东西，
+  // v32：输入能量门。人没说话时直接把 MeanVC2 的输出压到 0：
+  // MeanVC2 是 any-to-one 生成模型，静音喂进去也会"编"出一段似人声的东西，
   // 对方听到的就是变声器自己在喘气。开得快（3.5ms）不削句首，收得稍慢（14ms）。
   double gateTarget;
   const double kSil = 0.0022; // ≈ -53 dBFS：确定没人在说话
@@ -1581,7 +1465,7 @@ static id rb_zego_process_config(int sampleRate, int channel) {
       rb_flog(@"开始启用 VPIO");
       if ([input setVoiceProcessingEnabled:YES error:&vpErr]) {
         // AGC 必须留开：关掉之后 VPIO 不再把话筒抬到可用电平，采集只剩底噪级，
-        // 对面听着像"没声音"，这点电平进 LLVC 又会被硬放大成电音。
+        // 对面听着像"没声音"，这点电平进 MeanVC2 又会被硬放大成电音。
         if ([input respondsToSelector:@selector(setVoiceProcessingAGCEnabled:)]) {
           [input setVoiceProcessingAGCEnabled:YES];
           rb_flog(@"VPIO 已启用（AEC + 系统 AGC 开）");
@@ -1608,10 +1492,10 @@ static id rb_zego_process_config(int sampleRate, int channel) {
   _sampleRate = (int)fmt.sampleRate;
 
   // 采样率不是 48000 时不再重建引擎（重建会重置 VPIO 和整个音频链路，
-  // 通话中那一下直接让对方的声音消失）。改成：这一通不加载 LLVC，
+  // 通话中那一下直接让对方的声音消失）。改成：这一通不加载 MeanVC2，
   // 用 WSOLA 顶着；WSOLA 本身是按实际采样率建的，不会走音。
   if (_sampleRate != 48000) {
-    rb_flog(@"采集格式 %d Hz 不是 48000：这一通不加载 LLVC（避免走音），走 WSOLA", _sampleRate);
+    rb_flog(@"采集格式 %d Hz 不是 48000：这一通不加载 MeanVC2（避免走音），走 WSOLA", _sampleRate);
   }
 
   _shifter = rb_wsola_create(_sampleRate, (float)_pitch);
@@ -1688,13 +1572,13 @@ static id rb_zego_process_config(int sampleRate, int channel) {
   return YES;
 }
 
-// ---------------- LLVC 输入电平归一 ----------------
+// ---------------- MeanVC2 输入电平归一 ----------------
 
-/// LLVC 是 any-to-one，训练语料电平是固定的，喂进去的电平偏了音色就崩：
+/// MeanVC2 是 any-to-one，训练语料电平是固定的，喂进去的电平偏了音色就崩：
 /// 低电平会被模型硬放大成电音，高电平又被输出限幅压扁。系统 AGC 的落点
 /// 各机型各家环境都不一样，这里在进模型前再拉一次，目标 -20 dBFS。
 /// 慢速平滑（每块 5%，约 2 秒收敛），不会出抽吸感。
-- (void)normalizeForLlvc:(const float *)in count:(int)n out:(float *)dst {
+- (void)normalizeForMeanvc2:(const float *)in count:(int)n out:(float *)dst {
   double sq = 0.0;
   for (int i = 0; i < n; i++) sq += (double)in[i] * (double)in[i];
   double rms = (n > 0) ? sqrt(sq / (double)n) : 0.0;
@@ -1817,7 +1701,7 @@ static id rb_zego_process_config(int sampleRate, int channel) {
   const float *src = buffer.floatChannelData[0];
 
   // iOS 12 的输入节点不理 bufferSize，一次就丢 4800 帧（100ms）过来；
-  // 而 WSOLA / LLVC 的内部缓冲都按 20ms 以内设计。直接把 4800 帧
+  // 而 WSOLA / MeanVC2 的内部缓冲都按 20ms 以内设计。直接把 4800 帧
   // 塞进 rb_wsola_process 会踩坏它的内部缓冲——真机崩溃现场就是这个：
   //   Thread 30 Crashed，rb_voice +51388 / +53652 / +53792，
   //   上层是 AVFAudio 的 RealtimeMessenger.mServiceQueue，SIGSEGV。
@@ -1836,7 +1720,7 @@ static id rb_zego_process_config(int sampleRate, int channel) {
 
 - (void)handleFloats:(const float *)src frames:(int)frames {
 
-  // 采集电平观测：太低对面听不见，太高 LLVC 会被压出电音。每 3 秒报一次均值。
+  // 采集电平观测：太低对面听不见，太高 MeanVC2 会被压出电音。每 3 秒报一次均值。
   {
     double sq = 0.0;
     for (int i = 0; i < frames; i++) sq += (double)src[i] * (double)src[i];
@@ -1852,20 +1736,20 @@ static id rb_zego_process_config(int sampleRate, int channel) {
   }
   if (!_loggedFirstBuf) {
     _loggedFirstBuf = YES;
-    BOOL viaLlvc = (_llvcReady && _llvc);
+    BOOL viaMv2 = (_mv2Ready && _mv2);
     rb_flog(@"收到第一帧麦克风数据 frames=%d 路径=%@ 音色=%@ 降噪=%d/%d 音调=%.1f半音",
             frames,
-            viaLlvc ? @"LLVC(延迟约35ms)" : @"WSOLA(延迟约40ms)",
+            viaMv2 ? @"MeanVC2" : @"WSOLA(原声)",
             _voice.length ? _voice : @"-", _nsOn, _nsLevel, _pitch);
     rb_log_footprint(@"首帧");
   }
 
   // 降噪在源头做：WSOLA 升调会把底噪一起抬上去。
-  // 但 LLVC 不走这条：模型吃的是干净语料，前面再削一遍谱包络，
+  // 但 MeanVC2 不走这条：模型吃的是干净语料，前面再削一遍谱包络，
   // 气息和泛音没了，出来就是"闷、糊、像变声器"。降噪只留给老链路。
-  BOOL llvcOn = (_llvcReady && _llvc);
+  BOOL mv2On = (_mv2Ready && _mv2);
   const float *proc = src;
-  if (_ns && _nsBuf && !llvcOn) {
+  if (_ns && _nsBuf && !mv2On) {
     rb_ns_process(_ns, src, _nsBuf, frames);
     proc = _nsBuf;
   }
@@ -1887,10 +1771,10 @@ static id rb_zego_process_config(int sampleRate, int channel) {
     _cap = newCap;
   }
 
-  if (llvcOn) {
+  if (mv2On) {
     if (_nsBuf) {
-      // LLVC 走这个：先把电平拉到 -20 dBFS 再进模型
-      [self normalizeForLlvc:proc count:frames out:_nsBuf];
+      // MeanVC2 走这个：先把电平拉到 -20 dBFS 再进模型
+      [self normalizeForMeanvc2:proc count:frames out:_nsBuf];
       [self enqueueFloats:_nsBuf count:frames];
     } else {
       [self enqueueFloats:proc count:frames];
@@ -1961,7 +1845,7 @@ static id rb_zego_process_config(int sampleRate, int channel) {
   });
 }
 
-// ---------------- LLVC 工作线程 ----------------
+// ---------------- MeanVC2 工作线程 ----------------
 
 - (void)enqueueFloats:(const float *)src count:(int)frames {
   @synchronized(self) {
@@ -1997,7 +1881,7 @@ static id rb_zego_process_config(int sampleRate, int channel) {
 // 当前引擎还有多少 48k 样本可读
 - (int)enginePending {
   @synchronized(self) {
-    if (_llvcReady && _llvc) return rb_llvc_pending(_llvc);
+    if (_mv2Ready && _mv2) return rb_meanvc2_pending(_mv2);
     return 0;
   }
 }
@@ -2005,7 +1889,7 @@ static id rb_zego_process_config(int sampleRate, int channel) {
 // 当前引擎还没凑满一片的样本数
 - (int)enginePartial {
   @synchronized(self) {
-    if (_llvcReady && _llvc) return rb_llvc_partial(_llvc);
+    if (_mv2Ready && _mv2) return rb_meanvc2_partial(_mv2);
     return 0;
   }
 }
@@ -2015,9 +1899,8 @@ static id rb_zego_process_config(int sampleRate, int channel) {
   while (guard++ < 600) {
     float in[RB_WORK_CHUNK];
     int n = 0;
-    BOOL flushNow = NO;
     @synchronized(self) {
-      if (!_running || !(_llvcReady && _llvc)) {
+      if (!_running || !(_mv2Ready && _mv2)) {
         _busy = NO;
         return;
       }
@@ -2028,45 +1911,22 @@ static id rb_zego_process_config(int sampleRate, int channel) {
         _pendN -= n;
         _lastInTime = CFAbsoluteTimeGetCurrent();
       } else if ([self enginePending] <= 0) {
-        if ([self enginePartial] > 0 &&
-            (CFAbsoluteTimeGetCurrent() - _lastInTime) > 0.12) {
-          flushNow = YES; // 用户停下来了：把不满一片的余量补零算掉，短句才出音
-        } else {
-          _busy = NO;
-          return;
-        }
+        _busy = NO;
+        return;
       }
     }
 
     float out[RB_WORK_CHUNK * 2];
     int outN = 0;
     CFTimeInterval t0 = CFAbsoluteTimeGetCurrent();
-    // v25：这里原来是用 @synchronized(self) 圈住整段推理（LLVC 一块 26ms，峰值 200ms+），
-    // 而 Zego 的采集回调（pushInlineOutput/popInlineOutput）也要抢同一把锁 ——
-    // 等于每 26ms 就把音频线程堵死一次，SDK 侧只能加大缓冲，这就是"越用越延迟"。
-    // 改成专门的 _engLock：只和"引擎销毁/换音色"互斥，推理期间采集回调照常跑。
-    // 锁序永远是 self → _engLock，不会反着来。
-    rb_llvc *llvc = NULL;
+    // _workQueue 上跑推理，不阻塞 Zego 采集回调；_engLock 只和
+    // "引擎销毁/换音色"互斥，推理期间采集回调照常取延迟线。
+    rb_meanvc2 *mv2 = NULL;
     [_engLock lock];
-    llvc = _llvc;
+    mv2 = _mv2;
     @try {
-      if (flushNow) {
-        if (llvc) rb_llvc_flush(llvc);
-        _flushCount++;
-        outN = 0;
-      } else if (llvc) {
-        if (!_llvcPrimed) {
-          // 先只喂不取，把环形缓冲攒到 RB_LLVC_PRIME 再开始出声
-          if (n > 0) rb_llvc_process(llvc, in, n, NULL, 0);
-          int buf = rb_llvc_pending(llvc);
-          if (buf >= RB_LLVC_PRIME) {
-            _llvcPrimed = YES;
-            rb_flog(@"LLVC 预灌完成 缓冲=%d（%.0fms）", buf, buf / 48.0);
-          }
-          outN = 0;
-        } else {
-          outN = rb_llvc_process(llvc, n > 0 ? in : NULL, n, out, RB_WORK_CHUNK * 2);
-        }
+      if (mv2) {
+        outN = rb_meanvc2_process(mv2, n > 0 ? in : NULL, n, out, RB_WORK_CHUNK * 2);
       }
     } @catch (NSException *e) {
       NSLog(@"[RbVoice] 处理异常: %@", e.reason);
@@ -2076,11 +1936,11 @@ static id rb_zego_process_config(int sampleRate, int channel) {
     CFTimeInterval dt = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0;
     _workMsTotal += dt;
     _workBlocks++;
-    if (_workBlocks % 40 == 0) {
-      // 每 40 块汇报：单块 ms / RTF（>1 说明跑不赢实时，会卡顿断续）
-      double rtf = (_workMsTotal / 40.0) / (RB_WORK_CHUNK / 48.0);
-      rb_flog(@"RTF=%.2f 单块=%.0fms 丢弃样本=%d 积压=%d flush=%d",
-              rtf, _workMsTotal / 40.0, _pendDropped, _pendN, _flushCount);
+    if (_workBlocks % 50 == 0) {
+      // 每 50 次推理调用（约 1 秒音频）汇报一次单次耗时
+      double rtf = (_workMsTotal / 50.0) / (RB_WORK_CHUNK / 48.0);
+      rb_flog(@"MeanVC2 RTF=%.2f 单块=%.0fms 丢弃样本=%d 积压=%d",
+              rtf, _workMsTotal / 50.0, _pendDropped, _pendN);
       rb_log_footprint(@"推理中");
       _workMsTotal = 0.0;
       _workBlocks = 0;
@@ -2093,24 +1953,22 @@ static id rb_zego_process_config(int sampleRate, int channel) {
       _outN += outN;
     }
 
-    // LLVC 的单块耗时单独记一笔：一块只有 26ms 音频，RTF>1 就是 A12 算不过来，
-    // 用户那头直接听成断续。每 128 块（约 3.3 秒）报一次。
-    if (_llvcReady && _llvc) {
+    if (_mv2Ready && _mv2) {
       double avgMs = 0, maxMs = 0;
       int blocks = 0;
       @synchronized(self) {
-        rb_llvc_stats(_llvc, &avgMs, &maxMs, &blocks);
+        rb_meanvc2_stats(_mv2, &avgMs, &maxMs, &blocks);
       }
-      if (blocks >= _llvcLoggedBlocks + 128) {
-        _llvcLoggedBlocks = blocks;
+      if (blocks >= _mv2LoggedBlocks + 256) {
+        _mv2LoggedBlocks = blocks;
         double outRms = _outN > 0 ? sqrt(_outSumSq / (double)_outN) : 0.0;
         double outDb = 20.0 * log10(outRms > 1e-7 ? outRms : 1e-7);
         _outSumSq = 0.0;
         _outN = 0;
-        rb_flog(@"LLVC 路径 块数=%d 平均%.1fms 峰值%.1fms /26ms块 RTF=%.2f 缓冲=%.0fms 输出=%.1f dBFS 输入=%.1f dBFS 门=%.2f 输出增益=%.2f",
-                blocks, avgMs, maxMs, avgMs / 26.0, rb_llvc_pending(_llvc) / 48.0, outDb,
+        rb_flog(@"MeanVC2 路径 调用=%d 平均%.1fms 峰值%.1fms 缓冲=%.0fms 输出=%.1f dBFS 输入=%.1f dBFS 门=%.2f 输出增益=%.2f",
+                blocks, avgMs, maxMs, rb_meanvc2_pending(_mv2) / 48.0, outDb,
                 20.0 * log10(_zInRmsSm > 1e-7 ? _zInRmsSm : 1e-7), _zGateSm, _zOutGainSm);
-        rb_log_footprint(@"LLVC推理中");
+        rb_log_footprint(@"MeanVC2推理中");
       }
     }
 
@@ -2199,12 +2057,12 @@ static id rb_zego_process_config(int sampleRate, int channel) {
   // 锁序统一 self → _engLock（推理线程拿锁时并不持有 self），不会反序。
   @synchronized(self) {
     [_engLock lock];
-    if (_llvc) {
-      rb_llvc *oldL = _llvc;
-      _llvc = NULL;
-      _llvcReady = NO;
-      _llvcPrimed = NO;
-      if (oldL) rb_llvc_destroy(oldL);
+    if (_mv2) {
+      rb_meanvc2 *oldL = _mv2;
+      _mv2 = NULL;
+      _mv2Ready = NO;
+      _mv2Primed = NO;
+      if (oldL) rb_meanvc2_destroy(oldL);
     }
     [_engLock unlock];
   }

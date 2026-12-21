@@ -1,7 +1,7 @@
 name: ios_voice_controller
 description: "iOS Voice Controller"
 publish_to: 'none'
-version: 4.0.2+51
+version: 4.0.3+52
 
 environment:
   sdk: '>=3.2.0 <4.0.0'
@@ -22,4 +22,4 @@ flutter:
   uses-material-design: true
   assets:
     - assets/audio/
-    - assets/llvc/
+    - assets/meanvc2/

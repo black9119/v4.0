@@ -187,58 +187,26 @@ class Globals {
     await prefs.setInt(_kDenoiseLevel, level);
   }
 
-  // ======== 端侧音色 ========
-  /// 当前音色 id，空字符串 = 不变声（走 WSOLA 调音或原声）
+  // ======== 端侧音色（MeanVC2 120ms 流式） ========
+  /// 当前音色 id，空字符串 = 不变声（原声）
   static String voiceModel = '';
   static const String _kVoiceModel = 'voice_model';
-  /// 一次性迁移标记：老版本默认音色已下架，首次启动迁移到 LLVC 默认音色
-  static const String _kLlvcMigrated = 'llvc_migrated_v1';
+  /// 一次性迁移标记：老版本音色已全部下架，首次启动迁移到 MeanVC2 默认音色
+  static const String _kMeanvc2Migrated = 'meanvc2_migrated_v1';
 
-  // ======== LLVC 音色（id 以 ll_ 开头，走 26ms 一块的神经变声） ========
-  /// 模型文件：assets/llvc/llvc_<id>_16k.onnx（打进包），
-  /// 也可放 Documents/rvc/<id>.onnx 覆盖（换音色不用重装）。
-  ///
-  /// v40：只留三条，按年龄/性别重命名并随包发布。
-  ///   ll_true_voice  真声级（原 ll_f8312 基线）
-  ///   ll_mid_male    中年男声
-  ///   ll_old_female  老年女声
-  /// 模型文件同名：assets/llvc/llvc_<short>_16k.onnx。
-  /// 旧 24k / RVC / v08-v11-v18 旧命名全部下架。
-  /// v41：六个「年龄 × 性别」槽位全部换成 AISHELL-3 干净语料重训版
-  /// （底噪 −46 ~ −74dB，旧 THCHS 版同口径只有 −52 ~ −59dB），真声级保留。
-  ///   ll_youth_male   青年男声
-  ///   ll_mid_male     中年男声
-  ///   ll_old_male     老年男声
-  ///   ll_youth_female 青年女声
-  ///   ll_mid_female   中年女声
-  ///   ll_old_female   老年女声
-  static const List<List<String>> llvcVoiceModels = <List<String>>[
-    <String>['ll_true_voice', '真声级'],
-    <String>['ll_youth_male', '青年男声'],
-    <String>['ll_mid_male', '中年男声'],
-    <String>['ll_old_male', '老年男声'],
-    <String>['ll_youth_female', '青年女声'],
-    <String>['ll_mid_female', '中年女声'],
-    <String>['ll_old_female', '老年女声'],
-
-    // ======== v46：20 个真训练音色（AISHELL-3 10 个 + THCHS-30 10 个）=======
-    // 与 v45 的 24 个「同一批模型换音高」不同，这里每一条都是独立 micro 微调
-    // 出来的说话人模型：教师音色来自语料真实说话人，音高层级仍由原生 WSOLA
-    // 按 id 里的三位目标基频拉到位（模型只管音色）。
-    //   id 规则  ll_n<性别>_<三位目标基频>_<来源标签>
-    //   模型文件 assets/llvc/llvc_<id 去掉 ll_>_16k.onnx
-    // ---------------- 男声 7 条 ----------------
-    <String>['ll_nm_116_1100', '老男·极低 116Hz'],
-    <String>['ll_nm_136_966', '老男·低沉 136Hz'],
-    <String>['ll_nm_137_631', '老男·沙哑 137Hz'],
-    <String>['ll_nm_156_241', '中男·标准 156Hz'],
-    <String>['ll_nm_173_590', '中男·沉稳 173Hz'],
-    <String>['ll_nm_179_261', '中男·明亮 179Hz'],
-    <String>['ll_nm_185_407', '青年男·清亮 185Hz'],
-    // ---------------- 女声 3 条 ----------------
-    <String>['ll_nf_214_534', '中女·低音 214Hz'],
-    <String>['ll_nf_225_309', '中女·柔和 225Hz'],
-    <String>['ll_nf_238_599', '青年女·明亮 238Hz'],
+  /// MeanVC2 明星音色（id 以 mv_ 开头）。
+  /// 模型文件：assets/meanvc2/{content_160ms,dit_120ms,vocoder}.onnx，
+  /// 每个音色一个 256 维说话人向量 assets/meanvc2/spk_<短名>.f32。
+  /// 也可放 Documents/rvc/meanvc2/ 整套覆盖（换模型/加音色不用重装）。
+  static const List<List<String>> meanvc2VoiceModels = <List<String>>[
+    <String>['mv_yuqian', '于谦'],
+    <String>['mv_gdg', '郭德纲'],
+    <String>['mv_linzhiling', '林志玲'],
+    <String>['mv_zhangzhaozhong', '张召忠'],
+    <String>['mv_zhaozhongxiang', '赵忠祥'],
+    <String>['mv_zhaobenshan', '赵本山'],
+    <String>['mv_zhaoliying', '赵丽颖'],
+    <String>['mv_huge', '胡歌'],
   ];
 
   /// v40：通话免提（扬声器）状态。A/B 端共享，接听推流后按这个状态重设路由，
@@ -258,15 +226,15 @@ class Globals {
 
   /// 耳返音量（0~1.5）
   static double sidetoneVolume = 0.6;
-  /// LLVC 输出增益覆盖：0 = 用模型自带默认（16k 1.30 / 24k 1.10）。
+  /// MeanVC2 输出增益覆盖：0 = 模型默认（1.0）。
   /// 真机上调音量走这个，改完立刻生效，不用重编。
-  static double llvcGain = 0.0;
+  static double meanvc2Gain = 0.0;
 
-  /// 这个音色是不是走 LLVC（原生按前缀选引擎，Dart 侧只用来分组显示）
-  static bool isLlvc(String id) => id.startsWith('ll_');
+  /// 这个音色是不是 MeanVC2 音色（原生按前缀选引擎）
+  static bool isMeanvc2(String id) => id.startsWith('mv_');
 
   static String voiceLabel(String id) {
-    for (final List<String> m in llvcVoiceModels) {
+    for (final List<String> m in meanvc2VoiceModels) {
       if (m[0] == id) return m[1];
     }
     return '原声';
@@ -292,36 +260,21 @@ class Globals {
     currentPort = prefs.getString(_kPort) ?? '副号';
     if (!ports.contains(currentPort)) currentPort = '副号';
     voiceModel = prefs.getString(_kVoiceModel) ?? '';
-    // v46：v45 的 24 个 ll_x_* 只是「同一批模型改音高」，已被真训练音色取代，
-    // 存量选择直接清空回到原声，避免装完 v46 还挂着一条不存在的 id。
-    if (voiceModel.startsWith('ll_x_')) voiceModel = '';
     // 变声预设 / 我的基频 / 微调 / 降噪
     presetId = prefs.getString(_kPresetId) ?? 'off';
-    // 一次性迁移到 LLVC：首次启动未选音色时给默认音色。
-    final bool llvcMigrated = prefs.getBool(_kLlvcMigrated) ?? false;
-    if (!llvcMigrated && !isLlvc(voiceModel)) {
-      voiceModel = llvcVoiceModels.first[0];
-      presetId = 'off'; // LLVC 自带目标基频，别再叠加 WSOLA 变调
+    // 一次性迁移到 MeanVC2：首次启动（或从旧版本升级）给默认明星音色。
+    final bool meanvc2Migrated = prefs.getBool(_kMeanvc2Migrated) ?? false;
+    if (!meanvc2Migrated && !isMeanvc2(voiceModel)) {
+      voiceModel = meanvc2VoiceModels.first[0];
+      presetId = 'off'; // MeanVC2 自带音色与音高，别再叠加 WSOLA 变调
       await prefs.setString(_kVoiceModel, voiceModel);
       await prefs.setString(_kPresetId, presetId);
-      await prefs.setBool(_kLlvcMigrated, true);
+      await prefs.setBool(_kMeanvc2Migrated, true);
     }
-    // v40：旧 id 映射到按年龄/性别重命名后的新 id，老用户升级后音色不丢。
-    const Map<String, String> legacyIds = <String, String>{
-      'll_f8312': 'll_true_voice',
-      'll_v08': 'll_true_voice',
-      'll_v11': 'll_mid_male',
-      'll_v18': 'll_old_female',
-    };
-    final String? mapped = legacyIds[voiceModel];
-    if (mapped != null) {
-      voiceModel = mapped;
-      await prefs.setString(_kVoiceModel, voiceModel);
-    }
-    // v40：本地存着的音色如果已不在表里（旧 ll_ssb1050、ll_01~04 或 RVC 01~20），
+    // 本地存着的音色如果已不在表里（旧版音色 id / RVC 等），
     // 直接落回原声，避免「显示原声却还去装一个包里没有的模型」。
     final bool known = voiceModel.isEmpty ||
-        llvcVoiceModels.any((List<String> m) => m[0] == voiceModel);
+        meanvc2VoiceModels.any((List<String> m) => m[0] == voiceModel);
     if (!known) {
       voiceModel = '';
       await prefs.setString(_kVoiceModel, voiceModel);

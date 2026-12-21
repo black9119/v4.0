@@ -1,0 +1,74 @@
+#ifndef rb_meanvc2_h
+#define rb_meanvc2_h
+
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/// MeanVC2 端侧流式变声（ONNX Runtime，iOS 18+）。
+///
+/// 与网页版 meanvc2/js/mv2_engine.js 的 120ms 预设逐步对齐：
+///   16k 单声道
+///   → kaldi fbank 80 维（400 窗 / 160 hop / 512 FFT）
+///   → FastU2++ content encoder（19 帧窗、stride 16、带 att/cnn cache）
+///   → 4× 因果分段线性上采样 cond(256)
+///   → DiT mean-flow（12 帧块 + 4 帧前瞻，3 步 t=1→0，KV cache 跨块）
+///   → Vocos vocoder（流式左右上下文窗口）
+///   → ISTFT n_fft=640 / hop=160
+/// 引擎对外仍是 48k 单声道 float（内部 48k↔16k 抗混叠重采样），
+/// 由 RbVoicePlugin 的异步工作线程持续喂入并取回处理结果。
+typedef struct rb_meanvc2 rb_meanvc2;
+
+/// 平台是否支持（只在 iOS 18 及以上启用 ONNX Runtime）
+int rb_meanvc2_platform_supported(void);
+
+/// 是否已成功装载（会话创建 + 冒烟推理通过）
+int rb_meanvc2_is_ready(rb_meanvc2 *ctx);
+
+/// 创建并装载。modelsDir 目录下必须有：
+///   content_160ms.onnx / dit_120ms.onnx / vocoder.onnx
+///   spk_<voiceShort>.f32（1024 字节 = 256 个小端 float32）
+/// voiceId 形如 mv_yuqian；也兼容直接传短名 yuqian。
+rb_meanvc2 *rb_meanvc2_create(const char *modelsDir, const char *voiceId);
+
+/// 输入 48k 单声道 float，输出 48k 单声道 float，返回写出样本数。
+/// 内部环形缓冲；还没产出时返回 0（正常流式延迟）。
+/// in48 传 NULL 且 frames<=0 时只排空环形缓冲。
+int rb_meanvc2_process(rb_meanvc2 *ctx, const float *in48, int frames,
+                       float *out48, int outCap);
+
+/// 环形缓冲里还有多少 48k 样本可读
+int rb_meanvc2_pending(rb_meanvc2 *ctx);
+
+/// 还没形成一帧 fbank 的 16k 样本数
+int rb_meanvc2_partial(rb_meanvc2 *ctx);
+
+/// 结束当前语句：补齐剩余 DiT / vocoder 并输出尾部。之后需要 reset 才能复用。
+int rb_meanvc2_flush(rb_meanvc2 *ctx);
+
+/// 换时钟域（蓝牙 HFP 接通/断开）时调用：丢重采样状态与输出环，
+/// 避免旧采样率的数据在新格式下被放出来。
+void rb_meanvc2_reset_ring(rb_meanvc2 *ctx);
+
+/// 清空流式状态（不销毁 ONNX 会话），换通话时调用。
+void rb_meanvc2_reset(rb_meanvc2 *ctx);
+
+void rb_meanvc2_destroy(rb_meanvc2 *ctx);
+
+/// 输出增益（默认 1.0；在 16k→48k 插值后乘）
+void rb_meanvc2_set_gain(rb_meanvc2 *ctx, float gain);
+
+/// 推理耗时统计（毫秒），blocks 为 process 调用次数
+void rb_meanvc2_stats(rb_meanvc2 *ctx, double *avgMs, double *maxMs, int *blocks);
+void rb_meanvc2_reset_stats(rb_meanvc2 *ctx);
+
+/// 最近一次错误描述（创建/推理失败时用于日志）
+const char *rb_meanvc2_last_error(rb_meanvc2 *ctx);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

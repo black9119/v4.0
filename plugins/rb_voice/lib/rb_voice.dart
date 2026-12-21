@@ -91,7 +91,7 @@ class RbVoice {
   }
 
   /// 开启变声（同时开始采集）。pitch 单位是半音：+8 ≈ 男声变女声。
-  /// [voice] 为空走 WSOLA 变调；传 ll_ 开头的音色 id 走端侧 LLVC（iOS 18+）。
+  /// [voice] 为空走 WSOLA 变调；传 mv_ 开头的音色 id 走端侧 MeanVC2（iOS 18+）。
   /// [inline] 为 true 时不自建 AVAudioEngine，改成挂在 Zego 自己的采集回调上处理，
   /// 整机只保留 Zego 一套音频 IO（这是"本机一起引擎就听不到对方"的正解）。
   /// 返回设备实际采集采样率（0 = 启动失败），Dart 侧据此选 Zego 帧参数。
@@ -118,7 +118,7 @@ class RbVoice {
     return 0;
   }
 
-  /// 通话中切换音色。返回 true 表示端侧 LLVC 模型装载成功。
+  /// 通话中切换音色。返回 true 表示端侧 MeanVC2 模型装载成功。
   Future<bool> setVoice(String voice) async {
     await _hook();
     try {
@@ -143,10 +143,10 @@ class RbVoice {
     }
   }
 
-  /// 当前设备是否支持端侧 LLVC（iOS 18+）。低版本返回 false。
-  Future<bool> llvcAvailable() async {
+  /// 当前设备是否支持端侧 MeanVC2（iOS 18+）。低版本返回 false。
+  Future<bool> meanvcAvailable() async {
     try {
-      final int? ok = await _channel.invokeMethod<int>('llvcAvailable');
+      final int? ok = await _channel.invokeMethod<int>('meanvcAvailable');
       return ok == 1;
     } catch (_) {
       return false;
@@ -206,11 +206,7 @@ class RbVoice {
     } catch (_) {}
   }
 
-  /// 实时改 LLVC 输出增益（0.1~4.0，越界忽略）。
-  ///
-  /// 真机上调音量用，改完立刻生效，不用重编：
-  ///   24k 模型默认 1.10，16k 模型默认 1.30，都是按闸门实测的电平等响度值。
-  /// 如果你觉得比原声小，往上加 0.2~0.4 试；觉得发炸往下减。
+  /// 实时改 MeanVC2 输出增益（0.1~4.0，越界忽略）。模型默认 1.0。
   Future<void> setGain(double gain) async {
     await _hook();
     try {

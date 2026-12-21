@@ -581,7 +581,7 @@ class ZegoService {
 
   /// 推流成功后补设一次变声，避免采集启动把之前设置的变声冲掉
   Future<void> _reapplyVoice() async {
-    // 自定义采集链路里的变声由原生 RbVoice（WSOLA/LLVC）负责，
+    // 自定义采集链路里的变声由原生 RbVoice（WSOLA/MeanVC2）负责，
     // Zego 自带的变声器不能再叠一遍，否则音调会被抬两次
     if (_customCapture) return;
     try {
@@ -605,13 +605,13 @@ class ZegoService {
   /// 起原生采集并把处理后的 PCM 喂回 Zego
   Future<void> _startNativeCapture() async {
     voiceFallbackReason = null;
-    // 端侧变声（LLVC，跑在 ONNX Runtime 上）只在 iOS 18 及以上启用。
+    // 端侧变声（MeanVC2，跑在 ONNX Runtime 上）只在 iOS 18 及以上启用。
     // 低版本真机证据：iPhone 7 / iOS 12.5.7 一进变形就闪退（日志停在「开始装载
-    // LLVC 音色」，进程随即重启）。这类机器本来也不需要变声，直接走 Zego 自带
+    // MeanVC2 音色」，进程随即重启）。这类机器本来也不需要变声，直接走 Zego 自带
     // 麦克风这条最朴素的路，少一层自己的采集引擎就少一处炸点。
     bool osSupportsVoice = false;
     try {
-      osSupportsVoice = await RbVoice.instance.llvcAvailable();
+      osSupportsVoice = await RbVoice.instance.meanvcAvailable();
     } catch (_) {}
     if (!osSupportsVoice) {
       // 低版本（iOS 12 / iPhone 7）彻底不走我们自己的采集引擎了。三条真机证据：
@@ -650,9 +650,9 @@ class ZegoService {
       }
       return;
     }
-    // 兜底：实时通话只支持 LLVC 音色；未选或非法 id 统一收敛到默认音色。
-    if (!Globals.isLlvc(Globals.voiceModel)) {
-      final String forced = Globals.llvcVoiceModels.first[0];
+    // 兜底：实时通话只支持 MeanVC2 音色；未选或非法 id 统一收敛到默认音色。
+    if (!Globals.isMeanvc2(Globals.voiceModel)) {
+      final String forced = Globals.meanvc2VoiceModels.first[0];
       RbVoice.instance.logf(
           '音色「${Globals.voiceModel.isEmpty ? "未选" : Globals.voiceModel}」不适合实时通话，本通改用 $forced');
       await Globals.saveVoiceModel(forced);
@@ -667,9 +667,9 @@ class ZegoService {
       await ZegoExpressEngine.instance.muteMicrophone(false);
       RbVoice.instance.logf('inline：采集源=Microphone（Zego 自己采，变声在 SDK 回调里做）');
       // 顺序很关键：先让模型/链路就绪，再接 SDK 的采集回调。
-      // v32：inline 模式下音高一律传 0。LLVC 是端到端模型，音高参数根本不起作用，
+      // v32：inline 模式下音高一律传 0。MeanVC2 是端到端模型，音高参数根本不起作用，
       // 但真机日志里它一直是预设算出来的 9.9 半音（"prewarm 音调=9.9 半音"），
-      // 一旦 LLVC 没装载成功、链路回落到 WSOLA 兜底，就会在原本的音高上再叠
+      // 一旦 MeanVC2 没装载成功、链路回落到 WSOLA 兜底，就会在原本的音高上再叠
       // +9.9 半音 —— 变成又尖又怪的卡通音，比原声还难听。兜底就该是干净的直通。
       _nativeSampleRate = await RbVoice.instance.enable(
         pitch: 0.0,
@@ -677,11 +677,11 @@ class ZegoService {
         inline: true,
       );
       // 增益覆盖：上一通调过就续上，否则用模型自带默认
-      if (Globals.llvcGain > 0.1) {
-        await RbVoice.instance.setGain(Globals.llvcGain);
+      if (Globals.meanvc2Gain > 0.1) {
+        await RbVoice.instance.setGain(Globals.meanvc2Gain);
       }
       RbVoice.instance.logf(
-          'LLVC 增益=${Globals.llvcGain > 0.1 ? Globals.llvcGain.toStringAsFixed(2) : "模型默认"}');
+          'MeanVC2 增益=${Globals.meanvc2Gain > 0.1 ? Globals.meanvc2Gain.toStringAsFixed(2) : "模型默认"}');
       // 耳返状态跟着全局开关走：上一通开着的，这一通接着开
       await RbVoice.instance.setSidetone(
           on: Globals.sidetoneEnabled, volume: Globals.sidetoneVolume);
@@ -811,11 +811,10 @@ class ZegoService {
     // AVAudioEngine，旧的播放节点挂不上去；耳返完全由 Zego 耳机监听负责。
   }
 
-  /// 实时改 LLVC 输出增益（0.1~4.0）。0 表示交回模型默认值。
-  /// 24k 默认 1.10、16k 默认 1.30，都是按闸门实测的等响度值。
+  /// 实时改 MeanVC2 输出增益（0.1~4.0）。0 表示交回模型默认值 1.0。
   Future<void> setNativeVoiceGain(double gain) async {
     final double g = gain <= 0.1 ? 0.0 : gain.clamp(0.1, 4.0).toDouble();
-    Globals.llvcGain = g;
+    Globals.meanvc2Gain = g;
     if (g <= 0.1) return;
     try {
       await RbVoice.instance.setGain(g);

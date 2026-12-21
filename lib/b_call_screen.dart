@@ -260,8 +260,8 @@ class _BCallScreenState extends State<BCallScreen> {
           children: <Widget>[
             _sheetHeader('原声'),
             _modelTile(const <String>['', '原声（关闭变声）']),
-            _sheetHeader('真实感音色 LLVC · 约 35ms 延迟'),
-            ...Globals.llvcVoiceModels.map(_modelTile),
+            _sheetHeader('MeanVC2 明星音色 · 120ms 流式'),
+            ...Globals.meanvc2VoiceModels.map(_modelTile),
             const SizedBox(height: 12),
           ],
         ),
@@ -396,8 +396,8 @@ class _BCallScreenState extends State<BCallScreen> {
 
   Future<void> _openFineTune() async {
     double value = Globals.presetOffset;
-    // 增益：没调过就用模型默认（24k 1.10），调过就用上次的值
-    double gain = Globals.llvcGain > 0.1 ? Globals.llvcGain : 0.89;
+    // 增益：没调过就用模型默认 1.0，调过就用上次的值
+    double gain = Globals.meanvc2Gain > 0.1 ? Globals.meanvc2Gain : 1.0;
     final double? result = await showCupertinoModalPopup<double>(
       context: context,
       builder: (BuildContext c) => Container(
@@ -456,7 +456,7 @@ class _BCallScreenState extends State<BCallScreen> {
                   max: 2.4,
                   divisions: 36,
                   activeColor: const Color(0xFF0A84FF),
-                  // 只动 LLVC 的输出电平，立刻生效，不用挂断重连
+                  // 只动 MeanVC2 的输出电平，立刻生效，不用挂断重连
                   onChanged: (double v) {
                     setLocal(() => gain = v);
                     _zego.setNativeVoiceGain(v);
