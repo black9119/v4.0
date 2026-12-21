@@ -121,3 +121,139 @@ class NumberKeypad extends StatelessWidget {
     );
   }
 }
+
+
+/// iOS 原生「电话」拨号键盘（严格对照系统拨号盘尺寸）
+///
+/// 以 iPhone XR / 11（414×896pt）截图实测换算：
+///   圆键直径 85pt，列圆心距 115pt（键距 30pt），行圆心距 100pt（行距 15pt）
+///   键盘整体宽 3×85+2×30 = 315pt，居中后左右边距 49.5pt
+class NativeDialKeypad extends StatelessWidget {
+  final void Function(String digit) onTap;
+
+  const NativeDialKeypad({super.key, required this.onTap});
+
+  static const double keySize = 85;
+  static const double columnGap = 30;
+  static const double rowGap = 15;
+  static const Color _circle = Color(0xFF333333);
+
+  static const TextStyle _digitStyle = TextStyle(
+    color: Colors.white,
+    fontFamily: AppFonts.displayFamily,
+    fontSize: 39,
+    fontWeight: FontWeight.w500,
+    height: 1.0,
+    letterSpacing: 0,
+    fontFeatures: <FontFeature>[FontFeature.tabularFigures()],
+  );
+
+  static const TextStyle _letterStyle = TextStyle(
+    color: Colors.white,
+    fontFamily: AppFonts.family,
+    fontSize: 12.5,
+    fontWeight: FontWeight.w700,
+    height: 1.0,
+    letterSpacing: 2.4,
+  );
+
+  static const TextStyle _symbolStyle = TextStyle(
+    color: Colors.white,
+    fontFamily: AppFonts.displayFamily,
+    fontWeight: FontWeight.w500,
+    height: 1.0,
+    letterSpacing: 0,
+  );
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: <Widget>[
+        for (int r = 0; r < numberpadLayout.length; r++) ...<Widget>[
+          Row(
+            mainAxisSize: MainAxisSize.min,
+            children: <Widget>[
+              for (int c = 0; c < numberpadLayout[r].length; c++) ...<Widget>[
+                if (c > 0) const SizedBox(width: columnGap),
+                _buildKey(numberpadLayout[r][c]),
+              ],
+            ],
+          ),
+          if (r < numberpadLayout.length - 1) const SizedBox(height: rowGap),
+        ],
+      ],
+    );
+  }
+
+  Widget _buildKey(KeypadKey key) {
+    final bool isSymbol = key.digit == '*' || key.digit == '#';
+    return Pressable(
+      onTap: () => onTap(key.digit),
+      pressedScale: 0.93,
+      child: Semantics(
+        button: true,
+        label: key.digit,
+        child: Container(
+          width: keySize,
+          height: keySize,
+          decoration: const BoxDecoration(color: _circle, shape: BoxShape.circle),
+          child: Stack(
+            alignment: Alignment.center,
+            children: <Widget>[
+              // 原生拨号盘的 0~9 数字顶边齐平（连没有字母的 1 也一样），
+              // 不是整体居中；字母/「+」统一在数字下方。
+              if (!isSymbol)
+                Positioned(
+                  top: 16.2,
+                  left: 0,
+                  right: 0,
+                  child: Text(
+                    key.digit,
+                    textAlign: TextAlign.center,
+                    style: _digitStyle,
+                  ),
+                ),
+              if (key.letters.isNotEmpty)
+                Positioned(
+                  // 0 下面的「+」原生比字母更大、位置也略高一点
+                  top: key.letters == '+' ? 51.3 : 54.7,
+                  left: 0,
+                  right: 0,
+                  // Flutter 的 letterSpacing 会多算最后一个字后的间距，
+                  // 居中时整体偏左半个字距，这里补回来，和原生视觉中心一致。
+                  child: Transform.translate(
+                    offset: Offset(key.letters == '+' ? 1.0 : 2.0, 0),
+                    child: Text(
+                      key.letters,
+                      textAlign: TextAlign.center,
+                      style: key.letters == '+'
+                          ? _letterStyle.copyWith(fontSize: 16.5, letterSpacing: 0)
+                          : _letterStyle,
+                    ),
+                  ),
+                ),
+              // * 和 # 在原生圆键里是垂直居中的，且字形比例与数字不同
+              if (key.digit == '*')
+                // * 的字形在字体里偏上，原生拨号盘是把它当图形在圆里垂直居中
+                Transform.translate(
+                  offset: const Offset(0, 10),
+                  child: Transform.scale(
+                    scaleX: 0.95,
+                    scaleY: 1.0,
+                    child: Text('*', style: _symbolStyle.copyWith(fontSize: 58)),
+                  ),
+                ),
+              if (key.digit == '#')
+                Transform.scale(
+                  scaleX: 1.05,
+                  scaleY: 1.0,
+                  child: Text('#', style: _symbolStyle.copyWith(fontSize: 32)),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}

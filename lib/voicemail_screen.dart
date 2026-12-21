@@ -3,7 +3,7 @@ import 'package:flutter/material.dart';
 
 import 'globals.dart';
 
-/// 图6 语音信箱（静态结构）
+/// 图6 语音留言（静态结构）
 class VoicemailView extends StatelessWidget {
   const VoicemailView({super.key});
 
@@ -22,7 +22,7 @@ class VoicemailView extends StatelessWidget {
             alignment: Alignment.center,
             children: <Widget>[
               const Text(
-                '语音信箱',
+                '语音留言',
                 style: TextStyle(
                   color: Colors.white,
                   fontSize: 16,

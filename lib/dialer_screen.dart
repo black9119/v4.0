@@ -25,7 +25,7 @@ class DialerScreen extends StatefulWidget {
 class _DialerScreenState extends State<DialerScreen> {
   static const Color _bg = Color(0xFF000000);
   static const Color _blue = Color(0xFF0A84FF);
-  static const Color _grey = Color(0xFF8E8E93);
+  static const Color _grey = Color(0xFF7D7D7D); // 实测原生底栏未选中色 #7D7D7D
 
   String _input = '';
   int _tab = 3;
@@ -113,101 +113,55 @@ class _DialerScreenState extends State<DialerScreen> {
     }
   }
 
-  // ================= 拨号页（图2） =================
+  // ================= 拨号页（严格对照 iOS 原生 Phone 图2） =================
+  // 以下尺寸按 414×896pt（iPhone XR/11）截图实测换算：
+  //   顶部主副号标签：左 18pt、距安全区顶 13pt、42×21pt
+  //   键盘：85pt 圆键，列间距 30pt，行间距 15pt，首行顶 260pt
+  //   拨出键：直径 82pt，顶 661pt；底部 TabBar：高 48pt
   Widget _buildDialerBody() {
     return Column(
       children: <Widget>[
-        const SizedBox(height: 10),
+        const SizedBox(height: 13),
         Padding(
           padding: const EdgeInsets.symmetric(horizontal: 18),
-          child: Row(
-            children: <Widget>[
-              _buildPortTag(),
-            ],
-          ),
+          child: Row(children: <Widget>[_buildPortTag()]),
         ),
+        _buildInputArea(),
+        NativeDialKeypad(onTap: _pressKey),
+        const SizedBox(height: 16),
         SizedBox(
-          height: 56,
-          child: Center(
-            child: Pressable(
-              haptic: false,
-              onLongPress: _clearAll,
-              child: FittedBox(
-                fit: BoxFit.scaleDown,
-                child: Text(
-                  _input,
-                  maxLines: 1,
-                  style: const TextStyle(
-                    color: Colors.white,
-                    fontFamily: AppFonts.displayFamily,
-                    fontSize: 40,
-                    fontWeight: FontWeight.w300,
-                    letterSpacing: 1,
-                    fontFeatures: <FontFeature>[
-                      FontFeature.tabularFigures(),
-                    ],
-                  ),
-                ),
-              ),
-            ),
-          ),
-        ),
-        SizedBox(height: 44, child: _buildMatchRow()),
-        const SizedBox(height: 2),
-        Expanded(
-          child: NumberKeypad(
-            onTap: _pressKey,
-            keyColor: const Color(0xFF3A3A3C),
-            maxKeySize: 88,
-            horizontalPadding: 22,
-            verticalGap: 16,
-          ),
-        ),
-        SizedBox(
-          height: 112,
+          height: 82,
           child: Stack(
+            alignment: Alignment.center,
             children: <Widget>[
-              // 拨出键固定居中
-              Align(
-                alignment: Alignment.center,
-                child: Pressable(
-                  onTap: _call,
-                  pressedScale: 0.95,
-                  child: Container(
-                    width: 84,
-                    height: 84,
-                    decoration: BoxDecoration(
-                      color: _input.isEmpty
-                          ? const Color(0xFF30D158)
-                          : const Color(0xFF34C759),
-                      shape: BoxShape.circle,
-                    ),
-                    child: const Icon(CupertinoIcons.phone_fill,
-                        color: Colors.white, size: 38),
+              // 拨出键居中（原生 82pt 圆、系统绿 #30D158、电话图标 33pt）
+              Pressable(
+                onTap: _call,
+                pressedScale: 0.95,
+                child: Container(
+                  width: 82,
+                  height: 82,
+                  decoration: const BoxDecoration(
+                    color: Color(0xFF30D158),
+                    shape: BoxShape.circle,
                   ),
+                  child: const Icon(CupertinoIcons.phone_fill,
+                      color: Colors.white, size: 32),
                 ),
               ),
-              // 删除键固定贴右侧，与拨出键同一水平中线
+              // 删除键贴右，与拨出键同一水平中线（原生是纯白图标，无底框）
               if (_input.isNotEmpty)
                 Align(
                   alignment: Alignment.centerRight,
                   child: Padding(
-                    padding: const EdgeInsets.only(right: 28),
+                    padding: const EdgeInsets.only(right: 26),
                     child: Pressable(
                       onTap: _backspace,
                       pressedScale: 0.93,
-                      child: Container(
-                        width: 52,
-                        height: 36,
-                        decoration: BoxDecoration(
-                          color: const Color(0xFF2C2C2E),
-                          borderRadius: BorderRadius.circular(10),
-                        ),
-                        child: const Icon(
-                          CupertinoIcons.delete_left,
-                          color: Colors.white,
-                          size: 22,
-                        ),
+                      child: const Icon(
+                        CupertinoIcons.delete_left,
+                        color: Colors.white,
+                        size: 28,
                       ),
                     ),
                   ),
@@ -215,13 +169,57 @@ class _DialerScreenState extends State<DialerScreen> {
             ],
           ),
         ),
+        const Spacer(),
       ],
+    );
+  }
+
+  /// 号码显示区：空态就是原生那一整块 178pt 留白；
+  /// 有输入时号码居中显示，下面保留联系人联想行。
+  Widget _buildInputArea() {
+    return SizedBox(
+      height: 178,
+      child: Column(
+        mainAxisAlignment: MainAxisAlignment.center,
+        children: <Widget>[
+          if (_input.isNotEmpty)
+            Pressable(
+              haptic: false,
+              onLongPress: _clearAll,
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 366),
+                child: FittedBox(
+                  fit: BoxFit.scaleDown,
+                  child: Text(
+                    _input,
+                    maxLines: 1,
+                    style: const TextStyle(
+                      color: Colors.white,
+                      fontFamily: AppFonts.displayFamily,
+                      fontSize: 40,
+                      fontWeight: FontWeight.w300,
+                      letterSpacing: 1,
+                      fontFeatures: <FontFeature>[
+                        FontFeature.tabularFigures(),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          if (_input.isNotEmpty) const SizedBox(height: 8),
+          if (_input.isNotEmpty)
+            SizedBox(height: 30, child: _buildMatchRow()),
+        ],
+      ),
     );
   }
 
   Widget _buildPortTag() {
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2.5),
+      height: 21,
+      padding: const EdgeInsets.symmetric(horizontal: 5),
+      alignment: Alignment.center,
       decoration: BoxDecoration(
         color: _blue,
         borderRadius: BorderRadius.circular(5),
@@ -230,9 +228,10 @@ class _DialerScreenState extends State<DialerScreen> {
         Globals.currentPort,
         style: const TextStyle(
           color: Colors.white,
-          fontSize: 11.5,
-          fontWeight: FontWeight.w500,
-          height: 1.15,
+          fontSize: 16,
+          fontWeight: FontWeight.w600,
+          height: 1.0,
+          letterSpacing: 0,
         ),
       ),
     );
@@ -269,53 +268,93 @@ class _DialerScreenState extends State<DialerScreen> {
   }
 
   // ================= 底部 TabBar =================
+  // 原生实测：图标中心距底 65pt、图标 24pt、图标与文字间距 6pt、
+  // 文字 10pt 中黑，未选中灰 #7D7D7D，选中系统蓝 #0A84FF。
   Widget _buildTabBar() {
     return Container(
-      height: 64,
-      color: const Color(0xFF000000),
+      height: 48,
+      color: _bg,
+      padding: const EdgeInsets.only(top: 4, bottom: 2),
       child: Row(
-        mainAxisAlignment: MainAxisAlignment.spaceEvenly,
         children: <Widget>[
-          _navItem(0, CupertinoIcons.star_fill, CupertinoIcons.star, '个人收藏'),
-          _navItem(1, CupertinoIcons.clock_fill, CupertinoIcons.clock, '最近通话'),
-          _navItem(2, CupertinoIcons.person_crop_circle_fill, CupertinoIcons.person_crop_circle, '通讯录'),
-          _navItem(3, CupertinoIcons.circle_grid_3x3_fill, CupertinoIcons.circle_grid_3x3, '拨号键盘'),
-          _navItem(4, CupertinoIcons.recordingtape, CupertinoIcons.recordingtape, '语音信箱'),
+          _navItem(0, CupertinoIcons.star_fill, 27.5, '个人收藏'),
+          _navItem(1, CupertinoIcons.clock_fill, 27, '最近通话'),
+          _navItem(2, CupertinoIcons.person_crop_circle_fill, 27, '通讯录'),
+          _navItem(3, CupertinoIcons.circle_grid_3x3_fill, 28.5, '拨号键盘'),
+          _navItem(4, null, 0, '语音留言'),
         ],
       ),
     );
   }
 
-  Widget _navItem(int index, IconData activeIcon, IconData normalIcon,
-      String label) {
+  Widget _navItem(int index, IconData? icon, double iconSize, String label) {
     final bool active = _tab == index;
     final Color color = active ? _blue : _grey;
+    final Widget iconWidget = icon != null
+        ? Transform.translate(
+            // 「拨号键盘」三点图标在原生里略靠上一点
+            offset: Offset(0, index == 3 ? -0.75 : 0),
+            child: Icon(icon, color: color, size: iconSize),
+          )
+        : Transform.translate(
+            offset: const Offset(0, 1.5),
+            child: SizedBox(
+              width: 34,
+              height: 15,
+              child: CustomPaint(painter: _VoicemailIconPainter(color)),
+            ),
+          );
     return Expanded(
       child: Pressable(
         onTap: () => setState(() => _tab = index),
         pressedScale: 0.92,
-        child: SizedBox(
-          height: 64,
-          width: double.infinity,
-          child: Column(
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: <Widget>[
-              Icon(active ? activeIcon : normalIcon, color: color, size: 26),
-              const SizedBox(height: 3),
-              Text(
-                label,
-                maxLines: 1,
-                style: TextStyle(
-                  color: color,
-                  fontSize: 11,
-                  fontWeight: active ? FontWeight.w500 : FontWeight.w400,
-                  height: 1.1,
-                ),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: <Widget>[
+            SizedBox(height: 24, child: Center(child: iconWidget)),
+            const SizedBox(height: 8),
+            Text(
+              label,
+              maxLines: 1,
+              style: TextStyle(
+                color: color,
+                fontFamily: AppFonts.family,
+                fontFamilyFallback: AppFonts.fallback,
+                fontSize: 10,
+                fontWeight: FontWeight.w500,
+                height: 1.0,
+                letterSpacing: 0,
               ),
-            ],
-          ),
+            ),
+          ],
         ),
       ),
     );
   }
+}
+
+/// 原生「语音留言」图标：两个圆环 + 底部水平连线
+/// 实测外框 34×15pt、环线宽 2pt、两环外径 15pt、中间间隔 4pt。
+class _VoicemailIconPainter extends CustomPainter {
+  final Color color;
+  const _VoicemailIconPainter(this.color);
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final Paint paint = Paint()
+      ..color = color
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 2.0
+      ..strokeCap = StrokeCap.butt;
+    const double cy = 7.5;
+    const double radius = 6.5; // 外径 15pt：半径 7.5 减去半个线宽
+    canvas.drawCircle(const Offset(7.5, cy), radius, paint);
+    canvas.drawCircle(const Offset(26.5, cy), radius, paint);
+    // 底部连线：与两个圆环外底相切（圆心 y + 外半径 6.5 + 半线宽 1 = 14）
+    canvas.drawLine(const Offset(7.5, 14.0), const Offset(26.5, 14.0), paint);
+  }
+
+  @override
+  bool shouldRepaint(covariant _VoicemailIconPainter oldDelegate) =>
+      oldDelegate.color != color;
 }
