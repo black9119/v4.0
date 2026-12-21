@@ -1,4 +1,4 @@
-# ios_voice_controller 4.0.6
+# ios_voice_controller 4.0.7
 
 iOS 仿系统电话（Flutter · iOS 18+ 端侧变声）。
 
@@ -7,7 +7,7 @@ iOS 仿系统电话（Flutter · iOS 18+ 端侧变声）。
 - `lib/`：界面与业务逻辑（拨号页、A 端通话页、B 端控制台、通话记录、隐藏设置等）
 - `plugins/rb_voice/`：端侧音频插件（Zego 采集回调 inline + MeanVC2 120ms 流式变声，ONNX Runtime 原生 C++ 引擎）
 - `assets/audio/`：铃声、忙音、空号提示音
-- `assets/meanvc2/`：包内 MeanVC2 模型（content_160ms / dit_120ms / vocoder 三份 int8 ONNX）与 8 个明星音色说话人向量（于谦、郭德纲、林志玲、张召忠、赵忠祥、赵本山、赵丽颖、胡歌）
+- `assets/meanvc2/`：包内 MeanVC2 模型（content_160ms / dit_120ms / vocoder 三份 int8 ONNX）与 14 个明星音色说话人向量（于谦、郭德纲、林志玲、张召忠、赵忠祥、赵本山、赵丽颖、胡歌、古月、岳云鹏、王垠、陈震、张艺谋、梁静茹）
 - `ios/`：Xcode 工程与 Podfile（首次 `pod install` 自动下载 ONNX Runtime 静态框架）
 - `.github/workflows/build-ios.yml`：GitHub Actions 手动构建无签名 IPA
 
