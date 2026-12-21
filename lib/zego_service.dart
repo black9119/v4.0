@@ -527,6 +527,10 @@ class ZegoService {
     diagStage = '空闲';
     try {
       await _stopNativeCapture();
+      // 挂断时收起耳返监听；Globals.sidetoneEnabled 保留，下一通启动会按它重开。
+      try {
+        await ZegoExpressEngine.instance.enableHeadphoneMonitor(false);
+      } catch (_) {}
       await ZegoExpressEngine.instance.stopPublishingStream();
       // v40：每一通结束都把免提复位到听筒，免得下一通无声外放
       Globals.speakerOn = false;
@@ -777,11 +781,34 @@ class ZegoService {
   }
 
   /// 开/关耳返：B 端一边听对方，一边听自己变声后的效果
+  ///
+  /// v4.0.1 修复：v4.0 起变声挂在 Zego 的自定义采集处理回调里（inline 模式，
+  /// 本机不再自建 AVAudioEngine）。旧耳返把声音排给原生引擎的播放节点
+  /// `_selfPlayer`，但 inline 模式没有这个引擎，`_selfPlayer` 永远是 nil，
+  /// 所以耳返一直没声。
+  /// 改为使用 Zego 自带的耳机监听：`enableCustomAudioCaptureProcessing`
+  /// 的回调发生在「耳返之前」，Zego 监听的就是我们改写后的变声 PCM；
+  /// 而且播放复用 Zego 自己的音频 IO，不会和远端播放抢输出通道。
   Future<void> setSidetone(bool on, {double? volume}) async {
     Globals.sidetoneEnabled = on;
     if (volume != null) Globals.sidetoneVolume = volume;
-    await RbVoice.instance
-        .setSidetone(on: on, volume: Globals.sidetoneVolume);
+    // Globals 里是 0~1.5，Zego 耳机监听音量是 0~200（默认 60）。
+    final int zVol = (Globals.sidetoneVolume * 100).round().clamp(0, 200).toInt();
+    String route = '';
+    try {
+      final Map<String, dynamic> info = await RbVoice.instance.audioInfo();
+      route = (info['route'] ?? '').toString();
+    } catch (_) {}
+    try {
+      await ZegoExpressEngine.instance.setHeadphoneMonitorVolume(zVol);
+      await ZegoExpressEngine.instance.enableHeadphoneMonitor(on);
+      RbVoice.instance.logf(
+          '耳返(Zego 耳机监听) ${on ? "开" : "关"} 音量=$zVol 路由=$route');
+    } catch (e) {
+      RbVoice.instance.logf('耳返(Zego 耳机监听) 设置失败: $e');
+    }
+    // 不再调用 RbVoice.setSidetone：v4.0 只有 inline 链路，原生没有
+    // AVAudioEngine，旧的播放节点挂不上去；耳返完全由 Zego 耳机监听负责。
   }
 
   /// 实时改 LLVC 输出增益（0.1~4.0）。0 表示交回模型默认值。
