@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 import 'dart:ui' show FontFeature;
 
 import 'package:flutter/cupertino.dart';
@@ -45,6 +46,7 @@ class _BCallScreenState extends State<BCallScreen> {
   int _callToken = 0;
   bool _accepting = false;
   bool _finishing = false;
+  Map<String, dynamic>? _pendingInvite;
 
   @override
   void initState() {
@@ -72,43 +74,66 @@ class _BCallScreenState extends State<BCallScreen> {
   void _onSignal(Map<String, dynamic> data) {
     final String type = (data['type'] ?? '').toString();
     if (type == 'invite') {
-      if (_status != 'idle') return; // 通话中不再接新来电
-      _number = (data['number'] ?? '').toString();
-      _attribution = (data['attribution'] ?? '').toString();
-      _hotline = data['hotline'] == true;
-      _status = _hotline ? 'mirror' : 'ringing';
-      // 用户可能正停在拨号盘/联系人这些二级页面（B 端首页才是通话页），
-      // 来电界面会被盖住，只听到铃声却找不到接听按钮。先把上层路由全部收回。
-      if (mounted) {
-        final NavigatorState nav = Navigator.of(context);
-        if (nav.canPop()) {
-          nav.popUntil((Route<dynamic> r) => r.isFirst);
-        }
-      }
-      if (mounted) setState(() {});
-      if (_attribution.isEmpty) _resolveAttribution(_number);
-      if (_hotline) {
-        // 10086 / 10010：B 端只展示 A 端拨打的号码和归属地，不响铃、不需要接听。
-        RbVoice.instance.logf('特服展示 ${_number} · $_attribution（无需接听）');
-        _mirrorTimer?.cancel();
-        _mirrorTimer = Timer(const Duration(seconds: 90), () {
-          if (!mounted || _status != 'mirror') return;
-          _finishTalk();
-        });
+      // 正在真实通话中不接新来电；呼入/特服展示阶段收到新的 invite 视为对方重新拨打，
+      // 直接覆盖旧来电（真实使用中 A 端超时/重拨时常见）。收尾中则排队，收完再响。
+      if (_status == 'in_call') return;
+      if (_finishing) {
+        _pendingInvite = Map<String, dynamic>.from(data);
+        RbVoice.instance.logf('来电：上一通收尾中，先挂起新来电 $_number');
         return;
       }
-      RbVoice.instance.logf('来电 ${_number} · $_attribution');
-      // 振铃阶段不再预热麦克风引擎。真机 B 端日志：来电时预热，会话还停在铃声的
-      // Playback/44100，引擎就按 44100 建好了；接听时会话切成 48000，引擎被停、
-      // 拉起报 -10868，只能重搭——那一下正好把 Zego 的输出单元拆掉，右侧声浪整段 0.0。
-      // 现在改成：接听时先停铃声、把会话锁到 48k，再预热（见 _accept）。
-      RbVoice.instance.logf('来电：振铃阶段不预热引擎（等接听、会话锁 48k 后再起）');
-      _createRecord();
-      AudioManager().startRing(); // B 端振铃
+      _applyInvite(data);
     } else if (type == 'hangup' || type == 'reject') {
       if (_status == 'idle') return;
+      _pendingInvite = null;
       _finishTalk();
     }
+  }
+
+  void _applyInvite(Map<String, dynamic> data) {
+    // 如果旧状态还在响铃/特服展示，先清掉旧铃声和旧计时器
+    if (_status != 'idle') {
+      AudioManager().stop();
+      _timer?.cancel();
+      _timer = null;
+      _mirrorTimer?.cancel();
+      _mirrorTimer = null;
+      _seconds = 0;
+    }
+    _callToken++;
+    _accepting = false;
+    _number = (data['number'] ?? '').toString();
+    _attribution = (data['attribution'] ?? '').toString();
+    _hotline = data['hotline'] == true;
+    _status = _hotline ? 'mirror' : 'ringing';
+    // 用户可能正停在拨号盘/联系人这些二级页面（B 端首页才是通话页），
+    // 来电界面会被盖住，只听到铃声却找不到接听按钮。先把上层路由全部收回。
+    if (mounted) {
+      final NavigatorState nav = Navigator.of(context);
+      if (nav.canPop()) {
+        nav.popUntil((Route<dynamic> r) => r.isFirst);
+      }
+    }
+    if (mounted) setState(() {});
+    if (_attribution.isEmpty) _resolveAttribution(_number);
+    if (_hotline) {
+      // 10086 / 10010：B 端只展示 A 端拨打的号码和归属地，不响铃、不需要接听。
+      RbVoice.instance.logf('特服展示 $_number · $_attribution（无需接听）');
+      _mirrorTimer?.cancel();
+      _mirrorTimer = Timer(const Duration(seconds: 90), () {
+        if (!mounted || _status != 'mirror') return;
+        _finishTalk();
+      });
+      return;
+    }
+    RbVoice.instance.logf('来电 $_number · $_attribution');
+    // 振铃阶段不再预热麦克风引擎。真机 B 端日志：来电时预热，会话还停在铃声的
+    // Playback/44100，引擎就按 44100 建好了；接听时会话切成 48000，引擎被停、
+    // 拉起报 -10868，只能重搭——那一下正好把 Zego 的输出单元拆掉，右侧声浪整段 0.0。
+    // 现在改成：接听时先停铃声、把会话锁到 48k，再预热（见 _accept）。
+    RbVoice.instance.logf('来电：振铃阶段不预热引擎（等接听、会话锁 48k 后再起）');
+    _createRecord();
+    unawaited(AudioManager().startRing()); // B 端振铃
   }
 
   /// 兼容旧版 A 端：invite 没带 attribution 时，B 端本地补查一次。
@@ -148,10 +173,35 @@ class _BCallScreenState extends State<BCallScreen> {
       !_finishing &&
       (_status == 'ringing' || _status == 'in_call');
 
+  void _showSnack(String text) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(text),
+        duration: const Duration(seconds: 5),
+        backgroundColor: const Color(0xFFB3261E),
+      ),
+    );
+  }
+
   Future<void> _accept() async {
-    if (_status != 'ringing' || _accepting || _finishing) return;
+    if (_status == 'idle') {
+      _snack('当前没有来电');
+      return;
+    }
+    if (_status != 'ringing') return;
+    if (_accepting || _finishing) {
+      RbVoice.instance.logf('接听：忽略重复点击（accepting=$_accepting finishing=$_finishing）');
+      return;
+    }
     final int token = ++_callToken;
     _accepting = true;
+    RbVoice.instance.logf('接听：点击接听 号码=$_number 音色=${Globals.voiceModel}');
+    // 先切 UI：原生 iPhone 点接听后立即进入通话计时，不让用户等音频链路
+    // 初始化完才有反馈（以前 setState 在几次 await 之后，任何一步异常都会
+    // 表现成「点接听没反应」）。
+    setState(() => _status = 'in_call');
+    _startTimer();
     try {
       RbVoice.instance.logf('接听：停铃声');
       await AudioManager().stop(); // 先停铃声，再开麦
@@ -164,8 +214,6 @@ class _BCallScreenState extends State<BCallScreen> {
       // 之前 900ms 那次落在通话中，会把 Zego 的输出单元拆掉，远端彻底没声。
       await RbVoice.instance.reassertSession();
       if (!_acceptStillValid(token)) return;
-      setState(() => _status = 'in_call');
-      _startTimer();
       // 仅在启用原生变声时预热引擎；原声模式不起 VPIO，避免与 Zego 抢锁。
       // v20：预热只装模型（inline），绝不建 AVAudioEngine。
       if (Globals.useNativeVoice && ZegoService.voiceDeferSeconds == 0) {
@@ -193,7 +241,33 @@ class _BCallScreenState extends State<BCallScreen> {
       }
       RbVoice.instance.logFootprint('接听前');
       if (!_acceptStillValid(token)) return;
-      await _zego.send(<String, dynamic>{'type': 'accept'});
+      // 确保仍在房间（App 从后台回来/首次登录抖动后，直接 send 会失败）
+      try {
+        await _zego.loginRoom('B_User');
+      } catch (e) {
+        RbVoice.instance.logf('接听：补登录房间失败 $e');
+      }
+      if (!_acceptStillValid(token)) return;
+      // accept 信令最多重发 3 次：Zego setRoomExtraInfo 偶发失败时不能让 A 一直振铃
+      Object? sendErr;
+      for (int attempt = 1; attempt <= 3; attempt++) {
+        try {
+          await _zego.send(<String, dynamic>{'type': 'accept'});
+          sendErr = null;
+          break;
+        } catch (e) {
+          sendErr = e;
+          RbVoice.instance.logf('接听：发送 accept 第 $attempt 次失败 $e');
+          await Future<void>.delayed(Duration(milliseconds: 250 * attempt));
+          if (!_acceptStillValid(token)) return;
+        }
+      }
+      if (sendErr != null) {
+        RbVoice.instance.logf('接听：accept 信令发送失败，结束本通 $sendErr');
+        _showSnack('接听失败：信令发送失败，请重试');
+        await _hangUp();
+        return;
+      }
       if (!_acceptStillValid(token)) return;
       RbVoice.instance.logf('接听：已发出 accept，开始推流');
       await _zego.startPublish(); // 推自己的麦克风流
@@ -201,15 +275,7 @@ class _BCallScreenState extends State<BCallScreen> {
       if (_zego.voiceModelLoadFailed) {
         RbVoice.instance.logf('接听：MeanVC2 模型加载失败，B 端直接挂断');
         await _hangUp();
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(
-              content: Text('MeanVC2 模型加载失败，已挂断'),
-              duration: Duration(seconds: 5),
-              backgroundColor: Color(0xFFB3261E),
-            ),
-          );
-        }
+        _showSnack('MeanVC2 模型加载失败，已挂断');
         return;
       }
       RbVoice.instance.logf('接听：推流流程结束');
@@ -227,6 +293,23 @@ class _BCallScreenState extends State<BCallScreen> {
       final String recordId = _recordId;
       if (recordId.isNotEmpty) {
         await Globals.updateCallRecord(recordId, answered: true);
+      }
+    } catch (e) {
+      // 任何一步异常都要给用户明确提示，并且恢复到可再次接听的状态，
+      // 不能停在静默的 in_call/ringing 卡死。
+      RbVoice.instance.logf('接听异常：$e');
+      if (!mounted || token != _callToken) return;
+      _showSnack('接听失败：$e');
+      try {
+        await _zego.stopPublish();
+      } catch (_) {}
+      if (!mounted || token != _callToken) return;
+      _timer?.cancel();
+      _seconds = 0;
+      if (_status != 'idle' && !_finishing) {
+        setState(() => _status = 'ringing');
+        // 恢复振铃，允许用户再点一次接听
+        unawaited(AudioManager().startRing());
       }
     } finally {
       if (token == _callToken) _accepting = false;
@@ -285,6 +368,12 @@ class _BCallScreenState extends State<BCallScreen> {
       _status = 'idle';
       _finishing = false;
       if (mounted) setState(() {});
+      final Map<String, dynamic>? pending = _pendingInvite;
+      _pendingInvite = null;
+      if (pending != null) {
+        // 收尾期间挂起的新来电，现在立即响铃
+        _applyInvite(pending);
+      }
     }
   }
 
@@ -622,7 +711,7 @@ class _BCallScreenState extends State<BCallScreen> {
         child: SafeArea(
           child: _status == 'mirror'
               ? _buildHotlineMirror()
-              : _buildControlBody(),
+              : _buildResponsiveControlBody(),
         ),
       ),
     );
@@ -665,6 +754,31 @@ class _BCallScreenState extends State<BCallScreen> {
           ],
         ),
       ),
+    );
+  }
+
+  /// B 端控制页按 iPhone XR（414×818 安全区）原生尺寸设计；
+  /// 小屏（375×667 等 iOS 12 机型）整体等比缩到屏幕内，避免底部接听键被顶出屏幕。
+  Widget _buildResponsiveControlBody() {
+    return LayoutBuilder(
+      builder: (BuildContext context, BoxConstraints c) {
+        const double dw = 414;
+        const double dh = 818;
+        final double scale = math.min(
+          1.0,
+          math.min(c.maxWidth / dw, c.maxHeight / dh),
+        );
+        return Center(
+          child: SizedBox(
+            width: dw * scale,
+            height: dh * scale,
+            child: FittedBox(
+              fit: BoxFit.contain,
+              child: SizedBox(width: dw, height: dh, child: _buildControlBody()),
+            ),
+          ),
+        );
+      },
     );
   }
 

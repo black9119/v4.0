@@ -1,3 +1,4 @@
+import 'dart:math' as math;
 import 'dart:ui' show FontFeature;
 
 import 'package:flutter/cupertino.dart';
@@ -103,7 +104,7 @@ class _DialerScreenState extends State<DialerScreen> {
               left: 0,
               right: 0,
               bottom: 0,
-              height: 48 + 34 + 1,
+              height: 48 + MediaQuery.of(context).padding.bottom + 1,
               child: DecoratedBox(
                 decoration: BoxDecoration(
                   gradient: LinearGradient(
@@ -133,16 +134,42 @@ class _DialerScreenState extends State<DialerScreen> {
   Widget _buildTabBody() {
     switch (_tab) {
       case 0:
-        return const FavoritesView();
+        return _fitDesignCanvas(const FavoritesView());
       case 1:
-        return const RecentCallsView();
+        return _fitDesignCanvas(const RecentCallsView());
       case 2:
-        return const ContactsView();
+        return _fitDesignCanvas(const ContactsView());
       case 4:
-        return const VoicemailView();
+        return _fitDesignCanvas(const VoicemailView());
       default:
         return _buildDialerBody();
     }
+  }
+
+  /// 其余四个 Tab 是按 iPhone XR（414×770 安全区内容高度）实测坐标写的。
+  /// 在 4.7"（375×667，iOS 12）这类小屏上原坐标会顶出屏幕/被裁掉，
+  /// 这里按设计画布等比缩小到屏幕内；XR 上比例为 1，保持原样。
+  Widget _fitDesignCanvas(Widget child) {
+    return LayoutBuilder(
+      builder: (BuildContext context, BoxConstraints c) {
+        const double dw = 414;
+        const double dh = 770;
+        final double scale = math.min(
+          1.0,
+          math.min(c.maxWidth / dw, c.maxHeight / dh),
+        );
+        return Center(
+          child: SizedBox(
+            width: dw * scale,
+            height: dh * scale,
+            child: FittedBox(
+              fit: BoxFit.contain,
+              child: SizedBox(width: dw, height: dh, child: child),
+            ),
+          ),
+        );
+      },
+    );
   }
 
   // ================= 拨号页（严格对照 iOS 原生 Phone 图2） =================
@@ -151,116 +178,135 @@ class _DialerScreenState extends State<DialerScreen> {
   //   键盘：85pt 圆键，列间距 30pt，行间距 15pt，首行顶 260pt
   //   拨出键：直径 82pt，顶 661pt；底部 TabBar：高 48pt
   Widget _buildDialerBody() {
-    return Column(
-      children: <Widget>[
-        const SizedBox(height: 13),
-        Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 18),
-          child: Row(children: <Widget>[_buildPortTag()]),
-        ),
-        _buildInputArea(),
-        NativeDialKeypad(onTap: _pressKey),
-        const SizedBox(height: 16),
-        SizedBox(
-          height: 82,
-          child: Stack(
-            alignment: Alignment.center,
-            children: <Widget>[
-              // 拨出键居中（原生 82pt 圆、系统绿 #30D158、电话图标 33pt）
-              Pressable(
-                onTap: _call,
-                pressedScale: 0.95,
-                child: Container(
-                  width: 82,
-                  height: 82,
-                  decoration: const BoxDecoration(
-                    color: Color(0xFF30D158),
-                    shape: BoxShape.circle,
-                  ),
-                  child: const Icon(CupertinoIcons.phone_fill,
-                      color: Colors.white, size: 32),
-                ),
-              ),
-              // 删除键贴右，与拨出键同一水平中线（原生是纯白图标，无底框）
-              if (_input.isNotEmpty)
-                Align(
-                  alignment: Alignment.centerRight,
-                  child: Padding(
-                    padding: const EdgeInsets.only(right: 26),
-                    child: Pressable(
-                      onTap: _backspace,
-                      pressedScale: 0.93,
-                      child: const Icon(
-                        CupertinoIcons.delete_left,
-                        color: Colors.white,
-                        size: 28,
+    return LayoutBuilder(
+      builder: (BuildContext context, BoxConstraints c) {
+        final double w = c.maxWidth;
+        final double h = c.maxHeight;
+        // 以 iPhone XR 414pt 宽为设计基准：375pt→0.906，320pt→0.773。
+        final double s = (w / 414.0).clamp(0.72, 1.0);
+        final double topMargin = (13.0 * s).clamp(6.0, 13.0);
+        final double tagH = 21.0 * s;
+        final double keypadH = (85.0 * 4 + 15.0 * 3) * s;
+        final double gapAfterKeys = 16.0 * s;
+        final double callH = 82.0 * s;
+        final double fixed = topMargin + tagH + keypadH + gapAfterKeys + callH;
+        // 小屏优先压缩号码留白区（原生 178pt），把空间还给键盘和拨出键。
+        final double inputH = math.max(
+          64.0,
+          math.min(178.0 * s, h - fixed - 4.0),
+        );
+        return Column(
+          children: <Widget>[
+            SizedBox(height: topMargin),
+            Padding(
+              padding: EdgeInsets.symmetric(horizontal: 18 * s),
+              child: Row(children: <Widget>[_buildPortTag(s)]),
+            ),
+            SizedBox(
+              height: inputH,
+              child: _buildInputArea(s),
+            ),
+            NativeDialKeypad(onTap: _pressKey, scale: s),
+            SizedBox(height: gapAfterKeys),
+            SizedBox(
+              height: callH,
+              child: Stack(
+                alignment: Alignment.center,
+                children: <Widget>[
+                  // 拨出键居中（原生 82pt 圆、系统绿 #30D158、电话图标 33pt）
+                  Pressable(
+                    onTap: _call,
+                    pressedScale: 0.95,
+                    child: Container(
+                      width: 82 * s,
+                      height: 82 * s,
+                      decoration: const BoxDecoration(
+                        color: Color(0xFF30D158),
+                        shape: BoxShape.circle,
                       ),
+                      child: Icon(CupertinoIcons.phone_fill,
+                          color: Colors.white, size: 32 * s),
                     ),
                   ),
-                ),
-            ],
-          ),
-        ),
-        const Spacer(),
-      ],
+                  // 删除键贴右，与拨出键同一水平中线（原生是纯白图标，无底框）
+                  if (_input.isNotEmpty)
+                    Align(
+                      alignment: Alignment.centerRight,
+                      child: Padding(
+                        padding: EdgeInsets.only(right: 26 * s),
+                        child: Pressable(
+                          onTap: _backspace,
+                          pressedScale: 0.93,
+                          child: Icon(
+                            CupertinoIcons.delete_left,
+                            color: Colors.white,
+                            size: 28 * s,
+                          ),
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 4),
+          ],
+        );
+      },
     );
   }
 
-  /// 号码显示区：空态就是原生那一整块 178pt 留白；
+  /// 号码显示区：空态就是原生那一整块 178pt 留白（小屏会按可用高度压缩）；
   /// 有输入时号码居中显示，下面保留联系人联想行。
-  Widget _buildInputArea() {
-    return SizedBox(
-      height: 178,
-      child: Column(
-        mainAxisAlignment: MainAxisAlignment.center,
-        children: <Widget>[
-          if (_input.isNotEmpty)
-            Pressable(
-              haptic: false,
-              onLongPress: _clearAll,
-              child: ConstrainedBox(
-                constraints: const BoxConstraints(maxWidth: 366),
-                child: FittedBox(
-                  fit: BoxFit.scaleDown,
-                  child: Text(
-                    _input,
-                    maxLines: 1,
-                    style: const TextStyle(
-                      color: Colors.white,
-                      fontFamily: AppFonts.displayFamily,
-                      fontSize: 40,
-                      fontWeight: FontWeight.w300,
-                      letterSpacing: 1,
-                      fontFeatures: <FontFeature>[
-                        FontFeature.tabularFigures(),
-                      ],
-                    ),
+  Widget _buildInputArea(double s) {
+    return Column(
+      mainAxisAlignment: MainAxisAlignment.center,
+      children: <Widget>[
+        if (_input.isNotEmpty)
+          Pressable(
+            haptic: false,
+            onLongPress: _clearAll,
+            child: ConstrainedBox(
+              constraints: BoxConstraints(maxWidth: 366 * s),
+              child: FittedBox(
+                fit: BoxFit.scaleDown,
+                child: Text(
+                  _input,
+                  maxLines: 1,
+                  style: TextStyle(
+                    color: Colors.white,
+                    fontFamily: AppFonts.displayFamily,
+                    fontSize: 40 * s,
+                    fontWeight: FontWeight.w300,
+                    letterSpacing: 1,
+                    fontFeatures: const <FontFeature>[
+                      FontFeature.tabularFigures(),
+                    ],
                   ),
                 ),
               ),
             ),
-          if (_input.isNotEmpty) const SizedBox(height: 8),
-          if (_input.isNotEmpty)
-            SizedBox(height: 30, child: _buildMatchRow()),
-        ],
-      ),
+          ),
+        if (_input.isNotEmpty) SizedBox(height: 8 * s),
+        if (_input.isNotEmpty)
+          SizedBox(height: 30 * s, child: _buildMatchRow(s)),
+      ],
     );
   }
 
-  Widget _buildPortTag() {
+  Widget _buildPortTag(double s) {
     return Container(
-      height: 21,
-      padding: const EdgeInsets.symmetric(horizontal: 5),
+      height: 21 * s,
+      padding: EdgeInsets.symmetric(horizontal: 5 * s),
       alignment: Alignment.center,
       decoration: BoxDecoration(
         color: _blue,
-        borderRadius: BorderRadius.circular(5),
+        borderRadius: BorderRadius.circular(5 * s),
       ),
       child: Text(
         Globals.currentPort,
-        style: const TextStyle(
+        style: TextStyle(
           color: Colors.white,
-          fontSize: 16,
+          fontSize: 16 * s,
           fontWeight: FontWeight.w600,
           height: 1.0,
           letterSpacing: 0,
@@ -270,28 +316,29 @@ class _DialerScreenState extends State<DialerScreen> {
   }
 
   /// 号码联想行（无通讯录数据时显示号码预览，保持图2布局）
-  Widget _buildMatchRow() {
+  Widget _buildMatchRow(double s) {
     if (_input.isEmpty) return const SizedBox.shrink();
     return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 22),
+      padding: EdgeInsets.symmetric(horizontal: 22 * s),
       child: Row(
         children: <Widget>[
           Container(
-            width: 30,
-            height: 30,
+            width: 30 * s,
+            height: 30 * s,
             decoration: const BoxDecoration(
               color: Color(0xFF3A3A3C),
               shape: BoxShape.circle,
             ),
-            child: const Icon(CupertinoIcons.person_crop_circle, color: Color(0xFFB0B0B5), size: 18),
+            child: Icon(CupertinoIcons.person_crop_circle,
+                color: const Color(0xFFB0B0B5), size: 18 * s),
           ),
-          const SizedBox(width: 8),
+          SizedBox(width: 8 * s),
           Expanded(
             child: Text(
               _input,
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
-              style: const TextStyle(color: Color(0xFFB0B0B5), fontSize: 14),
+              style: TextStyle(color: const Color(0xFFB0B0B5), fontSize: 14 * s),
             ),
           ),
         ],

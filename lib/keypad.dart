@@ -131,7 +131,15 @@ class NumberKeypad extends StatelessWidget {
 class NativeDialKeypad extends StatelessWidget {
   final void Function(String digit) onTap;
 
-  const NativeDialKeypad({super.key, required this.onTap});
+  /// 小屏自适应比例：414pt 宽为 1.0，375pt 约 0.906，320pt 约 0.773。
+  /// 圆键直径、行距、字号与数字基线全部按同一比例缩放，保持原生比例不变。
+  final double scale;
+
+  const NativeDialKeypad({
+    super.key,
+    required this.onTap,
+    this.scale = 1.0,
+  });
 
   static const double keySize = 85;
   static const double columnGap = 30;
@@ -167,6 +175,7 @@ class NativeDialKeypad extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final double k = scale.clamp(0.68, 1.15);
     return Column(
       mainAxisSize: MainAxisSize.min,
       children: <Widget>[
@@ -175,19 +184,20 @@ class NativeDialKeypad extends StatelessWidget {
             mainAxisSize: MainAxisSize.min,
             children: <Widget>[
               for (int c = 0; c < numberpadLayout[r].length; c++) ...<Widget>[
-                if (c > 0) const SizedBox(width: columnGap),
-                _buildKey(numberpadLayout[r][c]),
+                if (c > 0) SizedBox(width: columnGap * k),
+                _buildKey(numberpadLayout[r][c], k),
               ],
             ],
           ),
-          if (r < numberpadLayout.length - 1) const SizedBox(height: rowGap),
+          if (r < numberpadLayout.length - 1) SizedBox(height: rowGap * k),
         ],
       ],
     );
   }
 
-  Widget _buildKey(KeypadKey key) {
+  Widget _buildKey(KeypadKey key, double k) {
     final bool isSymbol = key.digit == '*' || key.digit == '#';
+    final double size = keySize * k;
     return Pressable(
       onTap: () => onTap(key.digit),
       pressedScale: 0.93,
@@ -195,8 +205,8 @@ class NativeDialKeypad extends StatelessWidget {
         button: true,
         label: key.digit,
         child: Container(
-          width: keySize,
-          height: keySize,
+          width: size,
+          height: size,
           decoration: const BoxDecoration(color: _circle, shape: BoxShape.circle),
           child: Stack(
             alignment: Alignment.center,
@@ -205,31 +215,35 @@ class NativeDialKeypad extends StatelessWidget {
               // 不是整体居中；字母/「+」统一在数字下方。
               if (!isSymbol)
                 Positioned(
-                  top: 16.2,
+                  top: 16.2 * k,
                   left: 0,
                   right: 0,
                   child: Text(
                     key.digit,
                     textAlign: TextAlign.center,
-                    style: _digitStyle,
+                    style: _digitStyle.copyWith(fontSize: 39 * k),
                   ),
                 ),
               if (key.letters.isNotEmpty)
                 Positioned(
                   // 0 下面的「+」原生比字母更大、位置也略高一点
-                  top: key.letters == '+' ? 51.3 : 54.7,
+                  top: (key.letters == '+' ? 51.3 : 54.7) * k,
                   left: 0,
                   right: 0,
                   // Flutter 的 letterSpacing 会多算最后一个字后的间距，
                   // 居中时整体偏左半个字距，这里补回来，和原生视觉中心一致。
                   child: Transform.translate(
-                    offset: Offset(key.letters == '+' ? 1.0 : 2.0, 0),
+                    offset: Offset((key.letters == '+' ? 1.0 : 2.0) * k, 0),
                     child: Text(
                       key.letters,
                       textAlign: TextAlign.center,
                       style: key.letters == '+'
-                          ? _letterStyle.copyWith(fontSize: 16.5, letterSpacing: 0)
-                          : _letterStyle,
+                          ? _letterStyle.copyWith(
+                              fontSize: 16.5 * k, letterSpacing: 0)
+                          : _letterStyle.copyWith(
+                              fontSize: 12.5 * k,
+                              letterSpacing: 2.4 * k,
+                            ),
                     ),
                   ),
                 ),
@@ -237,18 +251,20 @@ class NativeDialKeypad extends StatelessWidget {
               if (key.digit == '*')
                 // * 的字形在字体里偏上，原生拨号盘是把它当图形在圆里垂直居中
                 Transform.translate(
-                  offset: const Offset(0, 10),
+                  offset: Offset(0, 10 * k),
                   child: Transform.scale(
                     scaleX: 0.95,
                     scaleY: 1.0,
-                    child: Text('*', style: _symbolStyle.copyWith(fontSize: 58)),
+                    child: Text('*',
+                        style: _symbolStyle.copyWith(fontSize: 58 * k)),
                   ),
                 ),
               if (key.digit == '#')
                 Transform.scale(
                   scaleX: 1.05,
                   scaleY: 1.0,
-                  child: Text('#', style: _symbolStyle.copyWith(fontSize: 32)),
+                  child: Text('#',
+                      style: _symbolStyle.copyWith(fontSize: 32 * k)),
                 ),
             ],
           ),
