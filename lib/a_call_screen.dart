@@ -4,10 +4,12 @@ import 'dart:ui' show FontFeature;
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
 import 'package:rb_voice/rb_voice.dart';
+import 'package:url_launcher/url_launcher.dart';
 import 'package:zego_express_engine/zego_express_engine.dart';
 
 import 'audio_manager.dart';
 import 'app_fonts.dart';
+import 'contacts_screen.dart';
 import 'glass.dart';
 import 'globals.dart';
 import 'keypad.dart';
@@ -189,6 +191,43 @@ class _ACallScreenState extends State<ACallScreen> {
     await ZegoExpressEngine.instance.muteMicrophone(_muted);
   }
 
+  /// FaceTime 通话：唤起系统 FaceTime 视频通话（facetime:// 号码）。
+  Future<void> _openFaceTime() async {
+    final Uri uri = Uri.parse('facetime://${widget.number}');
+    try {
+      final bool ok = await launchUrl(uri, mode: LaunchMode.externalApplication);
+      if (!ok) throw Exception('launch failed');
+    } catch (e) {
+      debugPrint('[A] FaceTime 唤起失败: $e');
+      if (!mounted) return;
+      await showCupertinoDialog<void>(
+        context: context,
+        builder: (BuildContext c) => CupertinoAlertDialog(
+          title: const Text('无法发起 FaceTime'),
+          content: const Text('FaceTime 视频通话需在系统支持的环境中使用。'),
+          actions: <Widget>[
+            CupertinoDialogAction(
+              onPressed: () => Navigator.of(c).pop(),
+              child: const Text('好'),
+            ),
+          ],
+        ),
+      );
+    }
+  }
+
+  /// 添加：打开通讯录（多方通话入口）。
+  void _addCall() {
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (BuildContext c) => const Scaffold(
+          backgroundColor: Colors.black,
+          body: SafeArea(child: ContactsView()),
+        ),
+      ),
+    );
+  }
+
   Future<void> _hangUp() async {
     await _zego.send(<String, dynamic>{'type': 'hangup'});
     // 自己挂断：直接回拨号页；对端挂断：_onSignal 里播 3 秒忙音后返回
@@ -261,20 +300,10 @@ class _ACallScreenState extends State<ACallScreen> {
         Padding(
           padding: const EdgeInsets.symmetric(horizontal: 22),
           child: Row(
-            children: <Widget>[
-              // 原生左上角：音频路由图标（点击切换听筒/扬声器）
-              Pressable(
-                onTap: _toggleSpeaker,
-                pressedScale: 0.9,
-                child: Icon(
-                  CupertinoIcons.speaker_2,
-                  color: Globals.speakerOn ? Colors.white : _grey,
-                  size: 26,
-                ),
-              ),
-              const Spacer(),
-              // 原生右上角：信息图标
-              const Icon(CupertinoIcons.chat_bubble_2, color: _grey, size: 24),
+            children: const <Widget>[
+              Spacer(),
+              // 原生右上角：信息图标（i）
+              Icon(CupertinoIcons.info_circle, color: Colors.white, size: 24),
             ],
           ),
         ),
@@ -348,10 +377,10 @@ class _ACallScreenState extends State<ACallScreen> {
         Row(
           mainAxisAlignment: MainAxisAlignment.center,
           children: <Widget>[
-            _actionBtn(CupertinoIcons.speaker_2, '音频', _toggleSpeaker,
+            _actionBtn(CupertinoIcons.speaker_3, '免提', _toggleSpeaker,
                 active: Globals.speakerOn),
             const SizedBox(width: 30),
-            _actionBtn(CupertinoIcons.videocam, 'FaceTime 通话', null),
+            _actionBtn(CupertinoIcons.videocam, 'FaceTime 通话', _openFaceTime),
             const SizedBox(width: 30),
             _actionBtn(CupertinoIcons.mic_slash, '静音', _toggleMute, active: _muted),
           ],
@@ -360,7 +389,7 @@ class _ACallScreenState extends State<ACallScreen> {
         Row(
           mainAxisAlignment: MainAxisAlignment.center,
           children: <Widget>[
-            _actionBtn(CupertinoIcons.person_badge_plus, '添加', null),
+            _actionBtn(CupertinoIcons.person_badge_plus, '添加', _addCall),
             const SizedBox(width: 30),
             _hangUpBtn(),
             const SizedBox(width: 30),
@@ -442,7 +471,7 @@ class _ACallScreenState extends State<ACallScreen> {
           child: Row(
             children: <Widget>[
               Spacer(),
-              Icon(CupertinoIcons.ellipsis_circle, color: _grey, size: 24),
+              Icon(CupertinoIcons.info_circle, color: Colors.white, size: 24),
             ],
           ),
         ),
