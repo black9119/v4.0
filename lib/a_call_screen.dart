@@ -261,10 +261,20 @@ class _ACallScreenState extends State<ACallScreen> {
         Padding(
           padding: const EdgeInsets.symmetric(horizontal: 22),
           child: Row(
-            children: const <Widget>[
-              Icon(CupertinoIcons.waveform, color: _dim, size: 26),
-              Spacer(),
-              Icon(CupertinoIcons.ellipsis_circle, color: _grey, size: 24),
+            children: <Widget>[
+              // 原生左上角：音频路由图标（点击切换听筒/扬声器）
+              Pressable(
+                onTap: _toggleSpeaker,
+                pressedScale: 0.9,
+                child: Icon(
+                  CupertinoIcons.speaker_2,
+                  color: Globals.speakerOn ? Colors.white : _grey,
+                  size: 26,
+                ),
+              ),
+              const Spacer(),
+              // 原生右上角：信息图标
+              const Icon(CupertinoIcons.chat_bubble_2, color: _grey, size: 24),
             ],
           ),
         ),
@@ -338,7 +348,7 @@ class _ACallScreenState extends State<ACallScreen> {
         Row(
           mainAxisAlignment: MainAxisAlignment.center,
           children: <Widget>[
-            _actionBtn(CupertinoIcons.speaker_3, '免提', _toggleSpeaker,
+            _actionBtn(CupertinoIcons.speaker_2, '音频', _toggleSpeaker,
                 active: Globals.speakerOn),
             const SizedBox(width: 30),
             _actionBtn(CupertinoIcons.videocam, 'FaceTime 通话', null),

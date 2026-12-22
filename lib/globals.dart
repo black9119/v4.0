@@ -429,6 +429,28 @@ class Globals {
     await prefs.setStringList(_kRecords, <String>[]);
   }
 
+  // ======== 通话记录号码伪装（呼出结束后 5 分钟内 +1） ========
+  /// 呼出记录在通话结束后的 5 分钟内，界面展示号码 = 实际号码 +1；
+  /// 5 分钟后自动恢复实际号码。仅呼出（out）记录生效，计时/日期逻辑不变。
+  /// 存储层始终保存真实号码，只在展示层按结束时间临时 +1。
+  static const int maskWindowMs = 5 * 60 * 1000;
+
+  /// 展示层号码：按「通话结束时间」判断是否在 5 分钟伪装窗口内。
+  static String displayNumber(CallRecord r) {
+    if (r.direction != 'out') return r.number;
+    final int endMs = r.time + r.duration * 1000;
+    final int nowMs = DateTime.now().millisecondsSinceEpoch;
+    if (nowMs < endMs || nowMs - endMs > maskWindowMs) return r.number;
+    return plusOneNumber(r.number);
+  }
+
+  /// 纯数字号码 +1；非纯数字（含 +、- 等）原样返回，避免崩溃。
+  static String plusOneNumber(String number) {
+    final BigInt? n = BigInt.tryParse(number);
+    if (n == null) return number;
+    return (n + BigInt.one).toString();
+  }
+
   static Map<String, dynamic>? _tryParse(String raw) {
     try {
       final dynamic decoded = jsonDecode(raw);

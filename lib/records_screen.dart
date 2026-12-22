@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
 
@@ -41,15 +43,21 @@ class _RecentCallsViewState extends State<RecentCallsView> {
   int _filter = 0; // 0 所有通话 / 1 未接来电
   String _keyword = '';
   final TextEditingController _searchController = TextEditingController();
+  Timer? _refreshTimer;
 
   @override
   void initState() {
     super.initState();
     _load();
+    // 呼出记录 5 分钟伪装窗口到期后自动恢复真实号码
+    _refreshTimer = Timer.periodic(const Duration(seconds: 10), (_) {
+      if (mounted) setState(() {});
+    });
   }
 
   @override
   void dispose() {
+    _refreshTimer?.cancel();
     _searchController.dispose();
     super.dispose();
   }
@@ -240,7 +248,7 @@ class _RecentCallsViewState extends State<RecentCallsView> {
                           child: Align(
                             alignment: Alignment.centerLeft,
                             child: Text(
-                              record.number,
+                              Globals.displayNumber(record),
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
                               style: TextStyle(
