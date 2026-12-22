@@ -1,6 +1,11 @@
-# ios_voice_controller 4.0.11
+# ios_voice_controller 4.0.12
 
 iOS 仿系统电话（Flutter · iOS 18+ 端侧变声）。
+
+## 4.0.12+61
+- 修复真机通话卡顿/延迟：`dit_120ms.onnx` 的 13 个 DQ+Gemm 改写成 DQ+Transpose+MatMul+Add，让 ORT 融合为 MatMulNBits，避免每步推理都把 int8 权重还原成 fp32（单步 24.8ms → 5.0ms）。
+- DiT KV 滑动窗口 1024 帧（约 10.2s）收紧到 256 帧（约 2.56s），长通话不再随缓存增长越跑越慢。
+- 推理队列 `rb_voice.work` 提升到 `QOS_CLASS_USER_INTERACTIVE`，让 MeanVC2 固定跑在性能核，避免被调度到能效核后单块耗时超过 20ms 预算。
 
 ## 4.0.11+60
 - A 端小屏自适应：拨号盘键盘/拨出键/输入区按屏宽比例缩放并优先压缩留白区，375×667、320×568 不再顶出屏幕；最近通话/通讯录/收藏/语音留言按 414×770 设计画布等比缩到屏内；底栏材质高度改读真实底部安全区。

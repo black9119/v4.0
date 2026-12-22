@@ -226,7 +226,11 @@ static int rb_perm_int(void) {
   instance->_nsOn = 1;      // 默认开降噪
   instance->_nsLevel = 1;
   instance->_engLock = [[NSRecursiveLock alloc] init];
-  instance->_workQueue = dispatch_queue_create("rb_voice.work", DISPATCH_QUEUE_SERIAL);
+  // 推理必须跑在性能核：默认 QoS 的串行队列在 A12 上会被调度到能效核，
+  // 真机日志里单块 24~35ms、峰值 330ms，RTF 直接 1.3~1.7。
+  dispatch_queue_attr_t workAttr = dispatch_queue_attr_make_with_qos_class(
+      DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
+  instance->_workQueue = dispatch_queue_create("rb_voice.work", workAttr);
   instance->_engineQueue = dispatch_queue_create("rb_voice.engine", DISPATCH_QUEUE_SERIAL);
   instance->_pcmQueue = dispatch_queue_create("rb_voice.pcm", DISPATCH_QUEUE_SERIAL);
   NSSetUncaughtExceptionHandler(&rb_uncaught_handler);

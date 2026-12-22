@@ -53,7 +53,7 @@ constexpr int kContentCnn = 6 * 1 * 256 * 8;
 constexpr int kChunk = 12;       // 120 ms
 constexpr int kBlock = 4;        // 40 ms look-ahead
 constexpr int kSteps = 3;
-constexpr int kKvMaxFrames = 1024; // ~10.2 s sliding window
+constexpr int kKvMaxFrames = 256;  // ~2.56 s sliding window
 
 constexpr int kNFFT = 640;
 constexpr int kHop = 160;
