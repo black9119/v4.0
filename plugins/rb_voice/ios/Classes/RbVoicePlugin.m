@@ -25,6 +25,9 @@
 #define RB_WORK_CHUNK 960
 /// MeanVC2 流式引擎自带约 230ms 算法缓冲，延迟线只再垫 60ms 抹平推理抖动。
 #define RB_MEANVC2_MAX_DELAY 11520
+/// v4.0.13：预缓冲目标降到 40ms（原 60ms）。预缓冲满后允许吃垫子，
+/// 不再要求每个回调都重新攒够 _zDelay+n，否则必然假断流并把延迟顶到 240ms。
+#define RB_MEANVC2_BASE_DELAY 1920
 
 // ---------------- 落盘日志（闪退后还能捞回来） ----------------
 // 真机闪退时 syslog 常常来不及抓，所以同时写一份到沙盒
@@ -208,6 +211,7 @@ static int rb_perm_int(void) {
   int _zLastSampleRate;  // 上次回调的采样率，变了就报一次
   int _zLastChannel;     // 上次回调的声道数
   BOOL _zLoggedFirstOut;
+  BOOL _zPrimed;         // 延迟线已预缓冲完成；NO 时先攒够 _zDelay 再出声
   /// 回调采样率/声道变化时置位，由推理线程在下一块前复位引擎重采样与输出环，
   /// 避免在实时音频线程里抢 _engLock 被一次 100ms+ 的推理卡住。
   BOOL _zNeedEngineReset;
@@ -1041,7 +1045,7 @@ static id rb_zego_process_config(int sampleRate, int channel) {
 /// 才不断流"的证据，90ms 是拍脑袋给的；现在断流会自适应 +20ms 一档往上加，
 /// 所以基准给低一档更合适——垫子不够它自己会长，垫多了没人替它收。
 - (void)applyInlineDelayForRate:(int)sr bluetooth:(BOOL)bt {
-  int delay = 2880; // 统一 60ms @48k；蓝牙不再单独垫 90ms，靠自适应按需加长
+  int delay = RB_MEANVC2_BASE_DELAY; // 40ms @48k；蓝牙同样靠自适应按需加长
   _zDelayBase = delay;
   if (_zDelay != delay) {
     rb_flog(@"inline：延迟线 %d → %d 样本（%.0fms → %.0fms，蓝牙=%d）",
@@ -1064,6 +1068,7 @@ static id rb_zego_process_config(int sampleRate, int channel) {
   _lastRepairAt = 0;
   _loggedFirstBuf = NO;
   _zLoggedFirstOut = NO;
+  _zPrimed = NO;
   _zCallbacks = 0;
   _zLastSampleRate = 0;
   _zLastChannel = 0;
@@ -1101,9 +1106,9 @@ static id rb_zego_process_config(int sampleRate, int channel) {
   _zRead = 0;
   _zCount = 0;
   // MeanVC2 120ms 预设内部按 120ms 块产出（约 160ms 一循环），
-  // 外面再垫 60ms 延迟线抹平推理抖动；断流时自动 +20ms 一档往上加。
-  _zDelay = 2880;
-  _zDelayBase = 2880;
+  // 外面再垫 40ms 预缓冲抹平抖动；真断流时自动 +20ms 一档并重新预缓冲。
+  _zDelay = RB_MEANVC2_BASE_DELAY;
+  _zDelayBase = RB_MEANVC2_BASE_DELAY;
   _zLastUnderrunAt = 0;
   if (!_in16 || !_out16 || !_nsBuf || !_zIn || !_zOut || !_zRing || !_zIn48 || !_zOut48) {
     rb_flog(@"inline：缓冲分配失败");
@@ -1215,6 +1220,7 @@ static id rb_zego_process_config(int sampleRate, int channel) {
     @synchronized(self) {
       _zRead = 0;
       _zCount = 0;
+      _zPrimed = NO;
       // 不在这里碰 _engLock：Zego 回调是实时线程，推理线程一持有 _engLock
       // 就是 100ms+，会把这次回调整个卡住。只立个标记，让推理线程在下一块
       // 之前复位重采样器和内部输出环（旧格式残留 ~80ms 数据不能放到新格式里）。
@@ -1308,8 +1314,8 @@ static id rb_zego_process_config(int sampleRate, int channel) {
       // 而且断流只要零散来几次，延迟只会一路往上爬、从不回头 —— 这就是
       // "越打越慢"的根因。
       _zDelay -= 960;
-      if (_zDelay < (_zDelayBase > 0 ? _zDelayBase : 2880)) {
-        _zDelay = (_zDelayBase > 0 ? _zDelayBase : 2880);
+      if (_zDelay < (_zDelayBase > 0 ? _zDelayBase : RB_MEANVC2_BASE_DELAY)) {
+        _zDelay = (_zDelayBase > 0 ? _zDelayBase : RB_MEANVC2_BASE_DELAY);
       }
       _zLastUnderrunAt = now;
       rb_flog(@"inline：15 秒无断流，延迟线收回到 %.0fms", _zDelay / 48.0);
@@ -1488,7 +1494,12 @@ static id rb_zego_process_config(int sampleRate, int channel) {
 - (int)popInlineOutput:(int16_t *)dst count:(int)n {
   int got = 0;
   @synchronized(self) {
-    if (_zRing && _zCount >= _zDelay + n) {
+    // v4.0.13：只有「启动/断流后重新预缓冲」阶段要求攒够 _zDelay+n；
+    // 一旦开始出声，只要环里还有 n 个样本就直接取，允许消耗垫子吸收抖动。
+    // 旧逻辑每次都要求 _zCount >= _zDelay+n，缓冲永远降不到垫子以下，
+    // 推理稍有停顿就连着报断流，延迟线 80ms 一跳，80ms 内被顶到 240ms。
+    int need = _zPrimed ? n : (_zDelay + n);
+    if (_zRing && _zCount >= need) {
       int r = _zRead;
       for (int i = 0; i < n; i++) {
         float v = _zRing[r];
@@ -1514,16 +1525,21 @@ static id rb_zego_process_config(int sampleRate, int channel) {
         }
       }
       _zPrevTail = (float)dst[n - 1] / 32767.0f;
+      _zPrimed = YES;
       if (!_zLoggedFirstOut) {
         _zLoggedFirstOut = YES;
         rb_flog(@"inline：开始出变声后的声音（恒定延迟 %.0fms）", _zDelay / 48.0);
       }
     } else {
       _zUnderrun += n;
-      // 关键：起通话的头 80~100ms 里 _zRing 还没攒够 _zDelay，必然会"断"几次，
-      // 那是设计内的预热，不是掉音。原来把它也算事件，结果每一通电话刚开始
-      // 延迟线就被顶到 120ms，整通都多拖 60ms。出过声之后才计。
-      if (_zLoggedFirstOut) _zUnderrunEvents++;
+      // 关键：起通话头几十毫秒还没攒够预缓冲，是设计内预热，不计断流。
+      // 真正在出声期间欠载才记一次事件，并且只记一次：进入重新预缓冲
+      // （_zPrimed=NO），等攒够新的 _zDelay+n 再继续，避免每 10ms 回调
+      // 重复计数、延迟线一次通话内被连加到 240ms。
+      if (_zPrimed) {
+        _zUnderrunEvents++;
+        _zPrimed = NO;
+      }
       _zWasUnderrun = YES;
     }
   }

@@ -1,6 +1,11 @@
-# ios_voice_controller 4.0.12
+# ios_voice_controller 4.0.13
 
 iOS 仿系统电话（Flutter · iOS 18+ 端侧变声）。
+
+## 4.0.13+62
+- 修复 4.0.12 真机日志里延迟线仍被顶到 240ms 的问题：`popInlineOutput` 原来要求每次回调都满足 `_zCount >= _zDelay + n`，预缓冲永远不能被消耗，推理稍一停顿就连续报 9 次断流、80ms 内把延迟线从 60 顶到 240ms。改为「预缓冲阶段攒够 `_zDelay+n` 才出声，出声后 `_zCount >= n` 即可从垫子里取」，真实欠载才计一次断流并重新预缓冲，避免重复计数。
+- MeanVC2 延迟线基准 60ms → 40ms；若真断流，自适应 +20ms 一档并在新水位重新预缓冲。
+
 
 ## 4.0.12+61
 - 修复真机通话卡顿/延迟：`dit_120ms.onnx` 的 13 个 DQ+Gemm 改写成 DQ+Transpose+MatMul+Add，让 ORT 融合为 MatMulNBits，避免每步推理都把 int8 权重还原成 fp32（单步 24.8ms → 5.0ms）。
