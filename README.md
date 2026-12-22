@@ -1,4 +1,4 @@
-# ios_voice_controller 4.0.9
+# ios_voice_controller 4.0.10
 
 iOS 仿系统电话（Flutter · iOS 18+ 端侧变声）。
 
@@ -6,7 +6,8 @@ iOS 仿系统电话（Flutter · iOS 18+ 端侧变声）。
 
 - `lib/`：界面与业务逻辑（拨号页、A 端通话页、B 端控制台、通话记录、隐藏设置等）
 - `plugins/rb_voice/`：端侧音频插件（Zego 采集回调 inline + MeanVC2 120ms 流式变声，ONNX Runtime 原生 C++ 引擎）
-- `assets/audio/`：来电铃声、A 端等待接听回铃音（`ringback.wav`，BigSoundBank #1614 CC0 440Hz 回铃音裁剪为 1.5s 响 + 3.5s 停的 5s 循环）、忙音、空号提示音
+- `assets/audio/`：来电铃声、A 端等待接听回铃音（`ringback.wav`，BigSoundBank #1614 CC0 440Hz 回铃音裁剪为 1.5s 响 + 3.5s 停的 5s 循环）、忙音、空号提示音、A 端拨打 10086/10010 的本地客服语音（`hotline_10086.wav` / `hotline_10010.wav`）
+- `assets/phone/phone.dat`：离线手机号归属地库（7 位号段二分查询，B 端展示 A 端所拨号码归属地）
 - `assets/meanvc2/`：包内 MeanVC2 模型（content_160ms / dit_120ms / vocoder 三份 int8 ONNX）与 20 个明星音色说话人向量（于谦、郭德纲、林志玲、张召忠、赵忠祥、赵本山、赵丽颖、胡歌、古月、岳云鹏、王垠、陈震、张艺谋、梁静茹、王心凌、海霞、何炅、撒贝宁、周涛、董卿）
 - `ios/`：Xcode 工程与 Podfile（首次 `pod install` 自动下载 ONNX Runtime 静态框架）
 - `.github/workflows/build-ios.yml`：GitHub Actions 手动构建无签名 IPA

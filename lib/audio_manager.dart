@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:audioplayers/audioplayers.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
@@ -11,6 +13,7 @@ class AudioManager {
   AudioManager._internal();
 
   final AudioPlayer _player = AudioPlayer();
+  StreamSubscription<void>? _completeSub;
   String _playing = '';
   int _gen = 0; // 防止 play() 尚未完成时 stop() 被旧一代播放覆盖
 
@@ -21,6 +24,16 @@ class AudioManager {
     'empty': 'audio/empty_number.wav',
   };
 
+  /// 10086 / 10010 本地回放语音（各只播放一遍）
+  static const Map<String, String> _hotlineAssets = <String, String>{
+    '10086': 'audio/hotline_10086.wav',
+    '10010': 'audio/hotline_10010.wav',
+  };
+
+  /// 是否是 10086 / 10010 特服语音拨打
+  static bool isHotline(String number) =>
+      _hotlineAssets.containsKey(number.trim());
+
   /// 播放指定提示音；ring / ringback / busy 循环，empty 只播一遍
   Future<void> playSound(String soundName) async {
     if (soundName == 'stop') {
@@ -30,6 +43,8 @@ class AudioManager {
     final String? asset = _assets[soundName];
     if (asset == null) return;
     final int gen = ++_gen;
+    _completeSub?.cancel();
+    _completeSub = null;
     try {
       await _player.stop();
       if (gen != _gen) return;
@@ -57,6 +72,48 @@ class AudioManager {
     }
   }
 
+  /// A 端拨打 10086 / 10010：播放对应的本地客服语音，播完回调 onComplete。
+  /// 返回 false 表示本地资源不可用，由调用方决定降级方式。
+  Future<bool> playHotlineVoice(String number, {void Function()? onComplete}) async {
+    final String? asset = _hotlineAssets[number.trim()];
+    if (asset == null) return false;
+    final int gen = ++_gen;
+    _completeSub?.cancel();
+    _completeSub = null;
+    try {
+      await _player.stop();
+      if (gen != _gen) return true;
+      await _player.setReleaseMode(ReleaseMode.release);
+      if (gen != _gen) return true;
+      await _player.setVolume(1.0);
+      if (gen != _gen) return true;
+      _completeSub = _player.onPlayerComplete.listen((_) {
+        if (gen != _gen) return;
+        _completeSub?.cancel();
+        _completeSub = null;
+        _playing = '';
+        onComplete?.call();
+      });
+      await _player.play(AssetSource(asset));
+      if (gen != _gen) {
+        try {
+          await _player.stop();
+        } catch (_) {}
+        return true;
+      }
+      _playing = 'hotline';
+      return true;
+    } catch (e) {
+      if (gen != _gen) return true;
+      _completeSub?.cancel();
+      _completeSub = null;
+      debugPrint('播放音频失败($asset): $e');
+      _playing = '';
+      SystemSound.play(SystemSoundType.alert);
+      return false;
+    }
+  }
+
   /// B 端来电时循环播放铃声
   Future<void> startRing() => playSound('ring');
 
@@ -65,6 +122,8 @@ class AudioManager {
 
   Future<void> stop() async {
     _gen++;
+    _completeSub?.cancel();
+    _completeSub = null;
     _playing = '';
     try {
       await _player.stop();
@@ -75,6 +134,8 @@ class AudioManager {
 
   void dispose() {
     _gen++;
+    _completeSub?.cancel();
+    _completeSub = null;
     _playing = '';
     _player.dispose();
   }

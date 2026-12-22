@@ -11,6 +11,7 @@ import 'app_fonts.dart';
 import 'glass.dart';
 import 'globals.dart';
 import 'keypad.dart';
+import 'phone_attribution.dart';
 import 'pressable.dart';
 import 'zego_service.dart';
 
@@ -41,6 +42,8 @@ class _ACallScreenState extends State<ACallScreen> {
   bool _muted = false;
   bool _showKeypad = false;
   bool _ended = false;
+  bool _hotline = false; // 10086 / 10010：本机直接播放客服语音，不等 B 接听
+  String _attribution = '';
 
   int _seconds = 0;
   Timer? _timer;
@@ -56,21 +59,45 @@ class _ACallScreenState extends State<ACallScreen> {
     Globals.speakerOn = false; // 新一通默认听筒
     _zego.onSignalReceived = _onSignal;
     _zego.onCommandReceived = _onCommand;
+    _hotline = AudioManager.isHotline(widget.number);
+    _attribution = await PhoneAttribution.lookup(widget.number);
+    if (_ended) return;
+    if (_hotline) {
+      // 10086 / 10010：本地立即播放客服语音，不依赖 B 端在线/接听；
+      // 同时把号码+归属地发给 B 做纯展示（B 收到后不响铃、无需接听）。
+      _connected = true;
+      _startTimer();
+      if (mounted) setState(() {});
+      unawaited(_inviteHotline());
+      final bool ok = await AudioManager().playHotlineVoice(
+        widget.number,
+        onComplete: () {
+          if (_ended) return;
+          unawaited(_finish(playBusy: false, notifyPeer: true));
+        },
+      );
+      if (!ok && !_ended) {
+        debugPrint('[A] 特服语音资源不可用，按拨号失败收场');
+        await _finish(playBusy: true, notifyPeer: true);
+      }
+      return;
+    }
     try {
       await _zego.loginRoom('A_User');
       if (_ended) return;
-      // Zego 音频会话初始化完成后再播回铃音，避免 init 的会话切换把铃声掐掉；
-      // B 接听、拒接、挂断或超时后停止
+      // 普通号码：Zego 音频会话初始化完成后再播回铃音，避免 init 的会话切换
+      // 把铃声掐掉；B 接听、拒接、挂断或超时后停止
       unawaited(AudioManager().startRingback());
       await _zego.send(<String, dynamic>{
         'type': 'invite',
         'number': widget.number,
+        'attribution': _attribution,
       });
     } catch (e) {
       // 登录/发信号失败以前会变成未捕获异常，界面永远停在「正在呼叫…」，
       // 除了杀 App 没有别的出路。这里直接收场并给一声忙音。
       debugPrint('[A] 拨打失败: $e');
-      await _finish(playBusy: true);
+      await _finish(playBusy: true, notifyPeer: true);
       return;
     }
     // 45 秒没人接就自己结束（真实电话 30~60 秒）。B 端没装、没网、
@@ -79,22 +106,38 @@ class _ACallScreenState extends State<ACallScreen> {
     _ringTimer = Timer(const Duration(seconds: 45), () {
       if (_connected || _ended) return;
       debugPrint('[A] 振铃超时 45 秒无人接听，自动结束');
-      _finish(playBusy: true);
+      _finish(playBusy: true, notifyPeer: true);
     });
+  }
+
+  /// 特服拨打时向 B 端发送纯展示 invite；即使 B 不在线/登录失败也不影响 A 端本地放音。
+  Future<void> _inviteHotline() async {
+    try {
+      await _zego.loginRoom('A_User');
+      if (_ended) return;
+      await _zego.send(<String, dynamic>{
+        'type': 'invite',
+        'number': widget.number,
+        'attribution': _attribution,
+        'hotline': true,
+      });
+    } catch (e) {
+      debugPrint('[A] 特服邀请 B 失败，仅本地播放: $e');
+    }
   }
 
   void _onSignal(Map<String, dynamic> data) {
     if (_ended) return;
     final String type = (data['type'] ?? '').toString();
     if (type == 'accept') {
-      if (_connected) return;
+      if (_connected || _hotline) return;
       _connected = true;
       _ringTimer?.cancel();
       _startTimer();
       if (mounted) setState(() {});
       unawaited(_beginTalking());
     } else if (type == 'hangup' || type == 'reject') {
-      _finish(playBusy: true);
+      _finish(playBusy: !_hotline);
     }
   }
 
@@ -152,11 +195,16 @@ class _ACallScreenState extends State<ACallScreen> {
     await _finish(playBusy: false);
   }
 
-  Future<void> _finish({required bool playBusy}) async {
+  Future<void> _finish({required bool playBusy, bool notifyPeer = false}) async {
     if (_ended) return;
     _ended = true;
     _timer?.cancel();
     _ringTimer?.cancel();
+    if (notifyPeer) {
+      try {
+        await _zego.send(<String, dynamic>{'type': 'hangup'});
+      } catch (_) {}
+    }
     await AudioManager().stop(); // 先掐掉回铃音，再走挂断/忙音
     await Globals.updateCallRecord(
       widget.recordId,

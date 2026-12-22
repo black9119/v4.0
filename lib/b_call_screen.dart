@@ -11,6 +11,7 @@ import 'audio_manager.dart';
 import 'dialer_screen.dart';
 import 'glass.dart';
 import 'globals.dart';
+import 'phone_attribution.dart';
 import 'pressable.dart';
 import 'zego_service.dart';
 
@@ -32,12 +33,15 @@ class _BCallScreenState extends State<BCallScreen> {
 
   final ZegoService _zego = ZegoService();
 
-  // idle 等待来电 / ringing 来电中 / in_call 通话中
+  // idle 等待来电 / ringing 来电中 / in_call 通话中 / mirror 10086/10010 仅展示
   String _status = 'idle';
   String _number = '';
+  String _attribution = '';
   String _recordId = '';
+  bool _hotline = false;
   int _seconds = 0;
   Timer? _timer;
+  Timer? _mirrorTimer;
   int _callToken = 0;
   bool _accepting = false;
   bool _finishing = false;
@@ -70,7 +74,9 @@ class _BCallScreenState extends State<BCallScreen> {
     if (type == 'invite') {
       if (_status != 'idle') return; // 通话中不再接新来电
       _number = (data['number'] ?? '').toString();
-      _status = 'ringing';
+      _attribution = (data['attribution'] ?? '').toString();
+      _hotline = data['hotline'] == true;
+      _status = _hotline ? 'mirror' : 'ringing';
       // 用户可能正停在拨号盘/联系人这些二级页面（B 端首页才是通话页），
       // 来电界面会被盖住，只听到铃声却找不到接听按钮。先把上层路由全部收回。
       if (mounted) {
@@ -80,7 +86,18 @@ class _BCallScreenState extends State<BCallScreen> {
         }
       }
       if (mounted) setState(() {});
-      RbVoice.instance.logf('来电 ${_number}');
+      if (_attribution.isEmpty) _resolveAttribution(_number);
+      if (_hotline) {
+        // 10086 / 10010：B 端只展示 A 端拨打的号码和归属地，不响铃、不需要接听。
+        RbVoice.instance.logf('特服展示 ${_number} · $_attribution（无需接听）');
+        _mirrorTimer?.cancel();
+        _mirrorTimer = Timer(const Duration(seconds: 90), () {
+          if (!mounted || _status != 'mirror') return;
+          _finishTalk();
+        });
+        return;
+      }
+      RbVoice.instance.logf('来电 ${_number} · $_attribution');
       // 振铃阶段不再预热麦克风引擎。真机 B 端日志：来电时预热，会话还停在铃声的
       // Playback/44100，引擎就按 44100 建好了；接听时会话切成 48000，引擎被停、
       // 拉起报 -10868，只能重搭——那一下正好把 Zego 的输出单元拆掉，右侧声浪整段 0.0。
@@ -92,6 +109,14 @@ class _BCallScreenState extends State<BCallScreen> {
       if (_status == 'idle') return;
       _finishTalk();
     }
+  }
+
+  /// 兼容旧版 A 端：invite 没带 attribution 时，B 端本地补查一次。
+  Future<void> _resolveAttribution(String number) async {
+    final String attr = await PhoneAttribution.lookup(number);
+    if (!mounted || _status == 'idle' || _number != number) return;
+    if (attr.isEmpty || attr == _attribution) return;
+    setState(() => _attribution = attr);
   }
 
   Future<void> _createRecord() async {
@@ -227,8 +252,11 @@ class _BCallScreenState extends State<BCallScreen> {
     _callToken++;
     _accepting = false;
     _timer?.cancel();
+    _mirrorTimer?.cancel();
+    _mirrorTimer = null;
     final int duration = _seconds;
     final bool answered = _status == 'in_call';
+    final bool wasHotline = _hotline;
     final String recordId = _recordId;
     try {
       await AudioManager().stop();
@@ -236,7 +264,7 @@ class _BCallScreenState extends State<BCallScreen> {
       // 通话中选的新音色：MeanVC2 之间走 1KB 声纹热切，本通立即生效；
       // 原声或热切失败则下一通生效。挂断后把原生侧模型对齐到 Globals.voiceModel：
       // 原声则释放模型，换角则预装。模型加载失败直接挂断时不再重复装坏模型。
-      if (!_zego.voiceModelLoadFailed) {
+      if (!wasHotline && !_zego.voiceModelLoadFailed) {
         RbVoice.instance.preload(Globals.voiceModel);
       }
       if (recordId.isNotEmpty) {
@@ -251,6 +279,8 @@ class _BCallScreenState extends State<BCallScreen> {
     } finally {
       _recordId = '';
       _number = '';
+      _attribution = '';
+      _hotline = false;
       _seconds = 0;
       _status = 'idle';
       _finishing = false;
@@ -576,6 +606,7 @@ class _BCallScreenState extends State<BCallScreen> {
   @override
   void dispose() {
     _timer?.cancel();
+    _mirrorTimer?.cancel();
     AudioManager().stop();
     _zego.stopPublish();
     _zego.onSignalReceived = null;
@@ -589,97 +620,159 @@ class _BCallScreenState extends State<BCallScreen> {
       backgroundColor: Colors.black,
       body: CallBackground(
         child: SafeArea(
-          child: Column(
-            children: <Widget>[
-              const SizedBox(height: 12),
-              Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 16),
-                child: Row(
-                  children: <Widget>[
-                    Pressable(
-                      onTap: _openDialer,
-                      pressedScale: 0.92,
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(
-                            horizontal: 10, vertical: 6),
-                        decoration: BoxDecoration(
-                          color: const Color(0xFF3A3A3C),
-                          borderRadius: BorderRadius.circular(16),
-                        ),
-                        child: const Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: <Widget>[
-                            Icon(CupertinoIcons.chevron_left,
-                                color: Color(0xFF0A84FF), size: 16),
-                            SizedBox(width: 2),
-                            Text(
-                              '拨号键盘',
-                              style: TextStyle(
-                                color: Color(0xFF0A84FF),
-                                fontSize: 13,
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                    const Spacer(),
-                    const Text(
-                      'B 端（控制）',
-                      style: TextStyle(color: Color(0x8AFFFFFF), fontSize: 14),
-                    ),
-                    const Spacer(),
-                    const SizedBox(width: 82),
-                  ],
-                ),
-              ),
-              const SizedBox(height: 8),
-              Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 24),
-                child: FittedBox(
-                  fit: BoxFit.scaleDown,
-                  child: Text(
-                    _number.isEmpty ? '等待来电' : _number,
-                    maxLines: 1,
-                    style: TextStyle(
-                      color: _number.isEmpty
-                          ? const Color(0xFF6E6E73)
-                          : Colors.white,
-                      fontFamily: AppFonts.displayFamily,
-                      fontSize: 34,
-                      fontWeight: FontWeight.w300,
-                      fontFeatures: const <FontFeature>[
-                        FontFeature.tabularFigures(),
-                      ],
-                    ),
-                  ),
-                ),
-              ),
-              const SizedBox(height: 8),
-              Text(
-                _status == 'ringing'
-                    ? '来电中...'
-                    : Globals.formatDuration(_seconds),
+          child: _status == 'mirror'
+              ? _buildHotlineMirror()
+              : _buildControlBody(),
+        ),
+      ),
+    );
+  }
+
+  /// 10086 / 10010：B 端只显示 A 端拨打的号码与归属地，不响铃、不显示接听键。
+  Widget _buildHotlineMirror() {
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 28),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: <Widget>[
+            FittedBox(
+              fit: BoxFit.scaleDown,
+              child: Text(
+                _number,
+                maxLines: 1,
                 style: const TextStyle(
-                  color: _grey,
-                  fontSize: 20,
+                  color: Colors.white,
+                  fontFamily: AppFonts.displayFamily,
+                  fontSize: 46,
+                  fontWeight: FontWeight.w600,
+                  letterSpacing: 1,
                   fontFeatures: <FontFeature>[FontFeature.tabularFigures()],
                 ),
               ),
-              const SizedBox(height: 18),
-              Expanded(
-                child: SingleChildScrollView(
-                  child: _buildPanel(),
+            ),
+            if (_attribution.isNotEmpty) ...<Widget>[
+              const SizedBox(height: 12),
+              Text(
+                _attribution,
+                textAlign: TextAlign.center,
+                style: const TextStyle(
+                  color: Color(0xFFB0B0B5),
+                  fontSize: 17,
                 ),
               ),
-              _buildCommandRow(),
-              const SizedBox(height: 18),
-              _buildAnswerRow(),
-              const SizedBox(height: 24),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildControlBody() {
+    return Column(
+      children: <Widget>[
+        const SizedBox(height: 12),
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 16),
+          child: Row(
+            children: <Widget>[
+              Pressable(
+                onTap: _openDialer,
+                pressedScale: 0.92,
+                child: Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFF3A3A3C),
+                    borderRadius: BorderRadius.circular(16),
+                  ),
+                  child: const Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: <Widget>[
+                      Icon(CupertinoIcons.chevron_left,
+                          color: Color(0xFF0A84FF), size: 16),
+                      SizedBox(width: 2),
+                      Text(
+                        '拨号键盘',
+                        style: TextStyle(
+                          color: Color(0xFF0A84FF),
+                          fontSize: 13,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              const Spacer(),
+              const Text(
+                'B 端（控制）',
+                style: TextStyle(color: Color(0x8AFFFFFF), fontSize: 14),
+              ),
+              const Spacer(),
+              const SizedBox(width: 82),
             ],
           ),
         ),
-      ),
+        const SizedBox(height: 8),
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 24),
+          child: FittedBox(
+            fit: BoxFit.scaleDown,
+            child: Text(
+              _number.isEmpty ? '等待来电' : _number,
+              maxLines: 1,
+              style: TextStyle(
+                color: _number.isEmpty
+                    ? const Color(0xFF6E6E73)
+                    : Colors.white,
+                fontFamily: AppFonts.displayFamily,
+                fontSize: 34,
+                fontWeight: FontWeight.w300,
+                fontFeatures: const <FontFeature>[
+                  FontFeature.tabularFigures(),
+                ],
+              ),
+            ),
+          ),
+        ),
+        if (_attribution.isNotEmpty) ...<Widget>[
+          const SizedBox(height: 6),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 24),
+            child: Text(
+              _attribution,
+              textAlign: TextAlign.center,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(
+                color: Color(0xFFB0B0B5),
+                fontSize: 15,
+              ),
+            ),
+          ),
+        ],
+        const SizedBox(height: 8),
+        Text(
+          _status == 'ringing'
+              ? '来电中...'
+              : Globals.formatDuration(_seconds),
+          style: const TextStyle(
+            color: _grey,
+            fontSize: 20,
+            fontFeatures: <FontFeature>[FontFeature.tabularFigures()],
+          ),
+        ),
+        const SizedBox(height: 18),
+        Expanded(
+          child: SingleChildScrollView(
+            child: _buildPanel(),
+          ),
+        ),
+        _buildCommandRow(),
+        const SizedBox(height: 18),
+        _buildAnswerRow(),
+        const SizedBox(height: 24),
+      ],
     );
   }
 
