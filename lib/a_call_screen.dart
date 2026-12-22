@@ -152,6 +152,15 @@ class _ACallScreenState extends State<ACallScreen> {
       AudioManager().playSound(action);
     } else if (action == 'stop') {
       AudioManager().stop();
+    } else if (action == 'mute') {
+      // B 端点「静音」：A 端停掉所有声音（回铃音等），进入接通计时（同真正接通）
+      if (_connected || _hotline || _ended) return;
+      _connected = true;
+      _ringTimer?.cancel();
+      AudioManager().stop();
+      _startTimer();
+      if (mounted) setState(() {});
+      unawaited(Globals.updateCallRecord(widget.recordId, answered: true));
     }
   }
 

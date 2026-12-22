@@ -386,6 +386,7 @@ class _BCallScreenState extends State<BCallScreen> {
       'power_off': '播放关机',
       'in_call': '播放正忙',
       'unreachable': '播放无法接通',
+      'mute': '静音',
     };
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
@@ -889,6 +890,8 @@ class _BCallScreenState extends State<BCallScreen> {
             child: _buildPanel(),
           ),
         ),
+        _buildMuteRow(),
+        const SizedBox(height: 10),
         _buildCommandRow(),
         const SizedBox(height: 18),
         _buildAnswerRow(),
@@ -1041,6 +1044,35 @@ class _BCallScreenState extends State<BCallScreen> {
             Text(label,
                 style: const TextStyle(color: Colors.white, fontSize: 13)),
           ],
+        ),
+      ),
+    );
+  }
+
+  /// 静音：A 端拨号后、未接听前，点此让 A 端停掉所有声音并进入接通计时。
+  Widget _buildMuteRow() {
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 12),
+      child: Center(
+        child: Pressable(
+          onTap: () => _sendCommand('mute'),
+          pressedScale: 0.95,
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 26, vertical: 11),
+            decoration: BoxDecoration(
+              color: _chipActive,
+              borderRadius: BorderRadius.circular(20),
+            ),
+            child: const Row(
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
+                Icon(CupertinoIcons.mic_slash, color: Colors.white, size: 14),
+                SizedBox(width: 6),
+                Text('静音',
+                    style: TextStyle(color: Colors.white, fontSize: 13)),
+              ],
+            ),
+          ),
         ),
       ),
     );
