@@ -144,7 +144,11 @@ class _ACallScreenState extends State<ACallScreen> {
   }
 
   void _onCommand(String action) {
-    if (action == 'busy' || action == 'empty') {
+    if (action == 'busy' ||
+        action == 'empty' ||
+        action == 'power_off' ||
+        action == 'in_call' ||
+        action == 'unreachable') {
       AudioManager().playSound(action);
     } else if (action == 'stop') {
       AudioManager().stop();

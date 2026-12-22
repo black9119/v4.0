@@ -22,6 +22,9 @@ class AudioManager {
     'ringback': 'audio/ringback.wav',
     'busy': 'audio/busy.wav',
     'empty': 'audio/empty_number.wav',
+    'power_off': 'audio/power_off.wav',
+    'in_call': 'audio/in_call.wav',
+    'unreachable': 'audio/unreachable.wav',
   };
 
   /// 10086 / 10010 本地回放语音（各只播放一遍）
@@ -48,9 +51,11 @@ class AudioManager {
     try {
       await _player.stop();
       if (gen != _gen) return;
-      await _player.setReleaseMode(
-        soundName == 'empty' ? ReleaseMode.release : ReleaseMode.loop,
-      );
+      // ring / ringback / busy 循环播放；其余（empty、关机、正忙、无法接通）播一遍
+      final bool loop = soundName == 'ring' ||
+          soundName == 'ringback' ||
+          soundName == 'busy';
+      await _player.setReleaseMode(loop ? ReleaseMode.loop : ReleaseMode.release);
       if (gen != _gen) return;
       await _player.setVolume(1.0);
       if (gen != _gen) return;

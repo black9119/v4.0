@@ -380,9 +380,16 @@ class _BCallScreenState extends State<BCallScreen> {
   Future<void> _sendCommand(String action) async {
     await _zego.send(<String, dynamic>{'type': 'command', 'action': action});
     if (!mounted) return;
+    const Map<String, String> labels = <String, String>{
+      'busy': '播放忙音',
+      'empty': '播放空号',
+      'power_off': '播放关机',
+      'in_call': '播放正忙',
+      'unreachable': '播放无法接通',
+    };
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
-        content: Text(action == 'busy' ? '已发送：播放忙音' : '已发送：播放空号'),
+        content: Text('已发送：${labels[action] ?? action}'),
         duration: const Duration(milliseconds: 800),
       ),
     );
@@ -1040,12 +1047,20 @@ class _BCallScreenState extends State<BCallScreen> {
   }
 
   Widget _buildCommandRow() {
-    return Row(
-      mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-      children: <Widget>[
-        _commandButton('播放忙音', () => _sendCommand('busy')),
-        _commandButton('播放空号', () => _sendCommand('empty')),
-      ],
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 12),
+      child: Wrap(
+        alignment: WrapAlignment.center,
+        spacing: 10,
+        runSpacing: 8,
+        children: <Widget>[
+          _commandButton('播放忙音', () => _sendCommand('busy')),
+          _commandButton('播放关机', () => _sendCommand('power_off')),
+          _commandButton('播放正忙', () => _sendCommand('in_call')),
+          _commandButton('播放无法接通', () => _sendCommand('unreachable')),
+          _commandButton('播放空号', () => _sendCommand('empty')),
+        ],
+      ),
     );
   }
 
