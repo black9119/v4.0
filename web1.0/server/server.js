@@ -131,15 +131,18 @@ function relayToRoom(peer, msg) {
 
 async function start() {
   if (!CONFIG.announcedIp) {
-    console.log('[boot] 未设置 PUBLIC_IP，尝试 STUN 探测（仅诊断用）...');
+    console.log('[boot] 未设置 PUBLIC_IP，尝试用 STUN 自动探测公网地址...');
     const mapped = await stunProbe();
     if (mapped) {
-      console.log(`[boot] STUN 映射: ${mapped.ip}:${mapped.port} —— 这是 NAT 出口地址，不能直接当 announcedAddress 使用`);
+      // 有独立公网 IP 的机器（真实 VPS）：探测结果就是本机出口 IP，可直接用
+      CONFIG.announcedIp = mapped.ip;
+      console.log(`[boot] 探测到 ${mapped.ip}:${mapped.port}`);
+      console.log('[boot] 若本机在 NAT 后面（云沙箱/共享出口），这个地址无法承接入向 UDP，');
+      console.log('[boot] 客户端会 ICE 失败。这种情况必须显式设置 PUBLIC_IP=<弹性公网IP>。');
     } else {
-      console.log('[boot] STUN 探测失败（UDP 出网可能被限制）');
+      CONFIG.announcedIp = '127.0.0.1';
+      console.log('[boot] STUN 探测失败（UDP 出网受限），降级为 127.0.0.1，仅本机回环可用');
     }
-    CONFIG.announcedIp = '127.0.0.1';
-    console.log('[boot] 降级为 127.0.0.1，仅本机回环可用');
   }
 
   worker = await mediasoup.createWorker({
