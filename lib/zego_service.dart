@@ -50,6 +50,15 @@ class ZegoService {
 
   /// 正在拉取的远端流，避免重复开拉
   final Set<String> _playingStreams = <String>{};
+
+  /// 当前房间内已知的远端流（onRoomStreamUpdate 维护）。清理残留拉流登记时，
+  /// 靠它把「本通刚登记的远端流」立刻补拉回来，不让对端声音干等 3 秒兜底。
+  final Set<String> _roomStreams = <String>{};
+
+  /// 拉流代次。清理残留登记时自增，作废仍在 200ms 延迟里、尚未真正开拉的旧 _play；
+  /// 避免旧 _play 延迟结束后又对同一个流重复 startPlayingStream（咔咔/爆音的根源）。
+  int _playGen = 0;
+
   bool _roomJoined = false; // 是否真的在房间里，loginRoom 幂等判断用
 
   /// 收到 B 端发来的指令（忙音 / 空号）
@@ -206,8 +215,10 @@ class ZegoService {
         // 不拉自己的流
         if ((item['userID'] ?? '') == _instance._userId) continue;
         if (isAdd) {
+          _instance._roomStreams.add(streamId);
           _instance._play(streamId);
         } else {
+          _instance._roomStreams.remove(streamId);
           _instance._stopPlay(streamId);
         }
       }
@@ -288,11 +299,15 @@ class ZegoService {
 
   Future<void> _play(String streamId) async {
     if (streamId.isEmpty) return;
+    final int g = _playGen;
     if (_playingStreams.contains(streamId)) return;
     _playingStreams.add(streamId);
     try {
       // 让上游回调彻底返回，再拉流
       await Future<void>.delayed(const Duration(milliseconds: 200));
+      // 延迟期间若清理残留重开了一通（_playGen 变了），这次拉流作废，交给新一轮。
+      // 注意：这里不 remove 登记——它可能已被清理 clear，或已被新一轮 _play 重新登记。
+      if (g != _playGen) return;
       // 不传 canvas：只放音频，不建视频视图
       await ZegoExpressEngine.instance.startPlayingStream(streamId);
       _startLevelMonitor();
@@ -470,6 +485,16 @@ class ZegoService {
           } catch (_) {}
         }
         _playingStreams.clear();
+      }
+      // 竞态修复：onRoomStreamUpdate 可能在上面清理之前就触发了 _play(B_User)，
+      // 而 _play 要先等 200ms 才真正 startPlayingStream。上面 clear 会把本通刚
+      // 登记的流也一并清掉，200ms 后旧 _play 照拉 → 登记里没有、3 秒兜底再拉一次，
+      // 同一路流被 startPlayingStream 两遍 = 不定时咔咔/爆音。
+      // 这里自增代次作废还在延迟里的旧 _play，再按房间流列表立刻补拉本通的远端流。
+      _playGen++;
+      for (final String s in _roomStreams.toList()) {
+        if (s.isEmpty) continue;
+        if (!_playingStreams.contains(s)) _play(s);
       }
       if (pubGen != _publishGen) {
         RbVoice.instance.logf('Zego: 推流前已挂断，放弃本通');
@@ -1008,6 +1033,8 @@ class ZegoService {
     for (final String id in _playingStreams.toList()) {
       await _stopPlay(id);
     }
+    _roomStreams.clear();
+    _playGen++;
     _userId = '';
     _roomJoined = false;
     try {
