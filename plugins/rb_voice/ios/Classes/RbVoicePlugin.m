@@ -25,9 +25,9 @@
 #define RB_WORK_CHUNK 960
 /// MeanVC2 流式引擎自带约 230ms 算法缓冲，延迟线只再垫 60ms 抹平推理抖动。
 #define RB_MEANVC2_MAX_DELAY 11520
-/// v4.0.13：预缓冲目标降到 40ms（原 60ms）。预缓冲满后允许吃垫子，
-/// 不再要求每个回调都重新攒够 _zDelay+n，否则必然假断流并把延迟顶到 240ms。
-#define RB_MEANVC2_BASE_DELAY 1920
+/// v4.0.26：预缓冲基准从 40ms 提到 60ms，多垫 20ms 吸收 A12 纯 CPU 推理抖动，
+/// 减少偶发断流导致的咔咔声（端到端延迟 +20ms）。
+#define RB_MEANVC2_BASE_DELAY 2880
 
 // ---------------- 落盘日志（闪退后还能捞回来） ----------------
 // 真机闪退时 syslog 常常来不及抓，所以同时写一份到沙盒
