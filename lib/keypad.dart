@@ -38,7 +38,7 @@ class NumberKeypad extends StatelessWidget {
     required this.onTap,
     this.keyColor = const Color(0xFFE4E4E7),
     this.digitColor = Colors.black,
-    this.letterColor = const Color(0xFF8A8A8E),
+    this.letterColor = Colors.black,
     this.maxKeySize = 86,
     this.horizontalPadding = 18,
     this.verticalGap = 12,
@@ -157,7 +157,7 @@ class NativeDialKeypad extends StatelessWidget {
   );
 
   static const TextStyle _letterStyle = TextStyle(
-    color: Color(0xFF8A8A8E),
+    color: Colors.black,
     fontFamily: AppFonts.family,
     fontSize: 12.5,
     fontWeight: FontWeight.w700,

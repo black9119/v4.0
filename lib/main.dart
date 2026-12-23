@@ -8,7 +8,7 @@ import 'dialer_screen.dart';
 import 'globals.dart';
 import 'package:rb_voice/rb_voice.dart';
 
-const String kBuildTag = 'v423+72';
+const String kBuildTag = 'v424+73';
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -27,6 +27,8 @@ class MyApp extends StatelessWidget {
     return MaterialApp(
       title: '电话',
       debugShowCheckedModeBanner: false,
+      // 自适应深浅色：iOS 12 无深色模式恒走 light（白色），
+      // iOS 18 跟随系统在 light/darkTheme 间自动切换。
       theme: ThemeData(
         brightness: Brightness.light,
         scaffoldBackgroundColor: Colors.white,
@@ -38,6 +40,20 @@ class MyApp extends StatelessWidget {
         splashColor: Colors.transparent,
         highlightColor: Colors.transparent,
         colorScheme: const ColorScheme.light(primary: Color(0xFF007AFF)),
+        snackBarTheme: const SnackBarThemeData(
+          backgroundColor: Color(0xFF2C2C2E),
+          contentTextStyle: TextStyle(color: Colors.white, fontSize: 14),
+        ),
+      ),
+      darkTheme: ThemeData(
+        brightness: Brightness.dark,
+        scaffoldBackgroundColor: Colors.black,
+        fontFamily: AppFonts.family,
+        fontFamilyFallback: AppFonts.fallback,
+        splashFactory: NoSplash.splashFactory,
+        splashColor: Colors.transparent,
+        highlightColor: Colors.transparent,
+        colorScheme: const ColorScheme.dark(primary: Color(0xFF0A84FF)),
         snackBarTheme: const SnackBarThemeData(
           backgroundColor: Color(0xFF2C2C2E),
           contentTextStyle: TextStyle(color: Colors.white, fontSize: 14),

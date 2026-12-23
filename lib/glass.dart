@@ -61,7 +61,7 @@ class GlassPanel extends StatelessWidget {
   }
 }
 
-/// 通话页背景（iOS 12 浅色模式为纯白）
+/// 通话页背景（自适应系统深浅色：iOS 12 恒浅色→白，iOS 18 跟随系统）
 class CallBackground extends StatelessWidget {
   final Widget child;
 
@@ -69,18 +69,27 @@ class CallBackground extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final bool dark =
+        MediaQuery.of(context).platformBrightness == Brightness.dark;
     return DecoratedBox(
-      decoration: const BoxDecoration(
+      decoration: BoxDecoration(
         gradient: LinearGradient(
           begin: Alignment.topCenter,
           end: Alignment.bottomCenter,
-          colors: <Color>[
-            Color(0xFFFFFFFF),
-            Color(0xFFFFFFFF),
-            Color(0xFFFFFFFF),
-            Color(0xFFF2F2F7),
-          ],
-          stops: <double>[0.0, 0.26, 0.62, 1.0],
+          colors: dark
+              ? const <Color>[
+                  Color(0xFF3C3C41),
+                  Color(0xFF2C2C30),
+                  Color(0xFF1C1C1E),
+                  Color(0xFF161618),
+                ]
+              : const <Color>[
+                  Color(0xFFFFFFFF),
+                  Color(0xFFFFFFFF),
+                  Color(0xFFFFFFFF),
+                  Color(0xFFF2F2F7),
+                ],
+          stops: const <double>[0.0, 0.26, 0.62, 1.0],
         ),
       ),
       child: child,
