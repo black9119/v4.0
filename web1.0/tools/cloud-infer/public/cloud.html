@@ -1,0 +1,250 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>云侧推理 端到端延迟</title>
+<style>
+  body { font: 14px/1.6 -apple-system, "PingFang SC", sans-serif; margin: 0; padding: 16px; background: #f5f5f7; color: #1d1d1f; }
+  h1 { font-size: 17px; margin: 0 0 12px; }
+  .card { background: #fff; border-radius: 12px; padding: 14px 16px; margin-bottom: 12px; box-shadow: 0 1px 3px rgba(0,0,0,.06); }
+  button { font: inherit; padding: 7px 14px; border-radius: 8px; border: none; background: #0071e3; color: #fff; cursor: pointer; }
+  button:disabled { background: #b8b8bd; }
+  table { width: 100%; border-collapse: collapse; }
+  td { padding: 5px 0; border-bottom: 1px solid #f0f0f2; }
+  td:last-child { text-align: right; font-variant-numeric: tabular-nums; font-weight: 600; }
+  .big { font-size: 30px; font-weight: 700; font-variant-numeric: tabular-nums; }
+  .hint { color: #86868b; font-size: 12px; }
+  pre { font: 12px/1.5 ui-monospace, Menlo, monospace; background: #fafafa; padding: 10px; border-radius: 8px; max-height: 180px; overflow: auto; margin: 0; }
+</style>
+</head>
+<body>
+<h1>云侧推理 · 端到端延迟 <span class="hint">打点音 1000Hz 上行 → 服务端真跑 ONNX → 回来播放</span></h1>
+
+<div class="card">
+  <button id="btnStart">开始</button>
+  <button id="btnStop" disabled>停止</button>
+  <span class="hint" id="status" style="margin-left:8px"></span>
+</div>
+
+<div class="card">
+  <div class="big" id="v-median">—</div>
+  <div class="hint">中位延迟（ms），<span id="v-n">0</span> 个样本</div>
+</div>
+
+<div class="card">
+  <table>
+    <tr><td>最小 / 最大</td><td id="v-minmax">—</td></tr>
+    <tr><td>P95</td><td id="v-p95">—</td></tr>
+    <tr><td>上行→下行 单块往返</td><td id="v-rtt">—</td></tr>
+    <tr><td>播放欠载次数</td><td id="v-under">0</td></tr>
+  </table>
+</div>
+
+<div class="card"><pre id="log"></pre></div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const logBox = $('log');
+function log(m) {
+  const t = new Date().toLocaleTimeString('zh-CN', { hour12: false });
+  logBox.textContent += `[${t}] ${m}\n`;
+  logBox.scrollTop = logBox.scrollHeight;
+}
+
+const SR16 = 16000, SR = 48000, CHUNK16 = 1920, CHUNK48 = 5760;
+const FREQ = 1000, BURST_MS = 40, EMIT_EVERY_MS = 1200;
+
+let ctx = null, ws = null, outGain = null;
+let sendTimer = null, emitTimer = null;
+let nextPlayTime = 0;
+let samples = [], underruns = 0, chunkRtts = [];
+let lastEmitAt = 0, emitAt = 0, samplesInChunk = 0;
+let sendSeq = 0, recvSeq = 0;
+const sentTimes = new Map();          // sendSeq -> 该块含打点音时的发出时刻
+let pendingTone = null;               // 最近一次含打点音的回包信息（分段拆解用）
+window.__pairs = [];
+
+function makeChunk(seq) {
+  const buf = new Float32Array(CHUNK16);
+  const now = Date.now();
+  if (now - lastEmitAt >= EMIT_EVERY_MS) {
+    lastEmitAt = now;
+    emitAt = now;                                   // 打点音"发出"的墙钟时刻
+    sentTimes.set(seq, now);
+    const n = Math.floor(SR16 * BURST_MS / 1000);   // 40ms = 640 样本
+    for (let i = 0; i < n; i++) {
+      const env = Math.min(1, Math.min(i, n - i) / (SR16 * 0.004));
+      buf[i] = 0.5 * Math.sin(2 * Math.PI * FREQ * i / SR16) * env;
+    }
+  }
+  return buf;
+}
+
+function upsample(chunk16) {
+  const out = new Float32Array(CHUNK48);
+  for (let i = 0; i < CHUNK16; i++) {
+    const v = chunk16[i];
+    out[i * 3] = v; out[i * 3 + 1] = v; out[i * 3 + 2] = v;
+  }
+  return out;
+}
+
+function play(chunk16) {
+  const ab = ctx.createBuffer(1, CHUNK48, SR);
+  ab.copyToChannel(upsample(chunk16), 0);
+  const src = ctx.createBufferSource();
+  src.buffer = ab;
+  src.connect(outGain);
+
+  const now = ctx.currentTime;
+  if (nextPlayTime < now + 0.02) {          // 欠载：重新起播
+    if (nextPlayTime > 0) underruns++;
+    nextPlayTime = now + 0.12;
+    $('v-under').textContent = underruns;
+  }
+  src.start(nextPlayTime);
+  nextPlayTime += CHUNK48 / SR;
+}
+
+function onDetect(tDetectWall) {
+  if (!emitAt) return;
+  const d = tDetectWall - emitAt;
+  if (d < 0 || d > 4000) return;
+  samples.push(d);
+  if (pendingTone) {
+    window.__pairs.push({
+      s: pendingTone.s,
+      emitToArrive: pendingTone.T1 - pendingTone.T0,
+      playLeadMs: (pendingTone.want - pendingTone.ctxNow) * 1000,
+      arriveToDetect: tDetectWall - pendingTone.T1,
+      total: d,
+    });
+    pendingTone = null;
+  }
+  render();
+}
+
+const workletCode = `
+  class ToneDetector extends AudioWorkletProcessor {
+    constructor(o) {
+      super();
+      const p = o.processorOptions || {};
+      this.c = 2 * Math.cos(2 * Math.PI * p.freq / p.sr);
+      this.powers = []; this.last = -1;
+    }
+    process(inputs) {
+      const ch = inputs[0] && inputs[0][0];
+      if (ch && ch.length) {
+        let s1 = 0, s2 = 0, e = 0;
+        for (let i = 0; i < ch.length; i++) {
+          const x = ch[i]; e += x * x;
+          const s0 = x + this.c * s1 - s2; s2 = s1; s1 = s0;
+        }
+        const p = (s1 * s1 + s2 * s2 - this.c * s1 * s2) / (ch.length * ch.length);
+        const tot = e / ch.length;
+        this.powers.push(p); if (this.powers.length > 80) this.powers.shift();
+        const sorted = this.powers.slice().sort((a, b) => a - b);
+        const floor = sorted[Math.floor(sorted.length * 0.2)] || 0;
+        const t = currentTime;
+        if (p > Math.max(floor * 8, 3e-6) && (tot < 1e-9 || p / tot > 0.12) && t - this.last > 0.5) {
+          this.last = t;
+          this.port.postMessage({ t });
+        }
+      }
+      return true;
+    }
+  }
+  registerProcessor('tone-detector', ToneDetector);`;
+
+async function start() {
+  $('btnStart').disabled = true;
+  $('btnStop').disabled = false;
+  $('status').textContent = '连接中…';
+
+  ctx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: SR });
+  await ctx.resume();
+  outGain = ctx.createGain(); outGain.gain.value = 0.9; outGain.connect(ctx.destination);
+
+  const url = URL.createObjectURL(new Blob([workletCode], { type: 'application/javascript' }));
+  await ctx.audioWorklet.addModule(url);
+  const det = new AudioWorkletNode(ctx, 'tone-detector', { processorOptions: { freq: FREQ, sr: SR } });
+  det.port.onmessage = (e) => {
+    const lagMs = (ctx.currentTime - e.data.t) * 1000;
+    onDetect(Date.now() - lagMs);
+  };
+  outGain.connect(det);        // 旁路监听播出去的信号
+  const sink = ctx.createGain(); sink.gain.value = 0; det.connect(sink); sink.connect(ctx.destination);
+
+  ws = new WebSocket((location.protocol === 'https:' ? 'wss' : 'ws') + '://' + location.host);
+  ws.binaryType = 'arraybuffer';
+
+  ws.onopen = () => {
+    log('已连接推理网关');
+    $('status').textContent = '运行中';
+    nextPlayTime = ctx.currentTime + 0.24;
+
+    sendTimer = setInterval(() => {
+      if (!ws || ws.readyState !== 1) return;
+      const chunk = makeChunk(sendSeq);
+      ws.send(chunk.buffer);
+      sendSeq++;
+    }, 120);
+  };
+
+  ws.onmessage = (e) => {
+    if (typeof e.data === 'string') return;
+    const chunk = new Float32Array(e.data);
+    if (chunk.length !== CHUNK16) return;
+    const s = recvSeq++;
+    const t0 = sentTimes.get(s - 2);   // 回包 s 的音频来自发出的 s-2 块（服务端 240ms 延迟线）
+    if (t0) {
+      sentTimes.delete(s);
+      pendingTone = { T0: t0, T1: Date.now(), want: nextPlayTime, ctxNow: ctx.currentTime, s };
+    }
+    play(chunk);
+  };
+
+  ws.onclose = () => { log('连接已断开'); $('status').textContent = '已断开'; };
+}
+
+function stop() {
+  if (sendTimer) clearInterval(sendTimer);
+  if (ws) { try { ws.close(); } catch (e) {} }
+  $('btnStart').disabled = false;
+  $('btnStop').disabled = true;
+  $('status').textContent = '已停止';
+}
+
+const pct = (a, p) => { const s = [...a].sort((x, y) => x - y); return s[Math.min(s.length - 1, Math.floor(s.length * p))] || 0; };
+function render() {
+  if (!samples.length) return;
+  const s = [...samples].sort((a, b) => a - b);
+  $('v-median').textContent = s[Math.floor(s.length / 2)].toFixed(0) + ' ms';
+  $('v-n').textContent = samples.length;
+  $('v-minmax').textContent = s[0].toFixed(0) + ' / ' + s[s.length - 1].toFixed(0) + ' ms';
+  $('v-p95').textContent = pct(samples, 0.95).toFixed(0) + ' ms';
+}
+
+$('btnStart').onclick = () => start().catch((e) => log('启动失败: ' + e.message));
+$('btnStop').onclick = stop;
+
+window.__cloud = {
+  pairs: () => window.__pairs.slice(),
+  samples: () => samples.slice(),
+  summary: () => {
+    if (!samples.length) return { n: 0, underruns };
+    const s = [...samples].sort((a, b) => a - b);
+    return {
+      n: s.length,
+      median: +s[Math.floor(s.length / 2)].toFixed(1),
+      min: +s[0].toFixed(1),
+      p95: +pct(s, 0.95).toFixed(1),
+      max: +s[s.length - 1].toFixed(1),
+      underruns,
+    };
+  },
+};
+</script>
+</body>
+</html>
