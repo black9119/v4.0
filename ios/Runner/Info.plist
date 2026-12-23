@@ -65,11 +65,10 @@
 	<true/>
 	<key>LSSupportsOpeningDocumentsInPlace</key>
 	<true/>
-	<!-- VoIP后台音频权限 -->
+	<!-- VoIP后台保活权限（去掉 audio：A 端无需后台音频，降低 iOS 12 待机耗电） -->
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>voip</string>
-		<string>audio</string>
 	</array>
 </dict>
 </plist>
