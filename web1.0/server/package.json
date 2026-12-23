@@ -9,6 +9,10 @@
   },
   "dependencies": {
     "mediasoup": "^3.16.0",
+    "mediasoup-client": "^3.29.0",
     "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.2"
   }
 }

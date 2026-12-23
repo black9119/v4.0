@@ -277,6 +277,14 @@ async function start() {
             set.add(peer);
             peer.send({ action: 'joined', peerId: peer.id, uid: peer.uid, room: roomId, peers: existing });
             relayToRoom(peer, { action: 'peer-joined', peerId: peer.id });
+            // SFU 模式：新人进房时补发已有音源，否则后到的一方永远收不到先到者的流
+            // （P2P 页面不处理 newProducer，收到即忽略）
+            for (const other of peers.values()) {
+              if (other === peer) continue;
+              for (const pid of other.producers.keys()) {
+                peer.send({ action: 'newProducer', data: { producerId: pid, peerId: other.id } });
+              }
+            }
             console.log(`[p2p] ${peer.uid} 加入房间 ${roomId}（${set.size} 人）`);
             // 房间满 2 人时，由后加入的一方发起 offer（约定：late-joiner 主叫）
             if (existing.length >= 1) peer.send({ action: 'should-offer' });

@@ -1,0 +1,380 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>RB 延迟测量 · SFU 版</title>
+<style>
+  body { font: 14px/1.6 -apple-system, "SF Pro Text", "PingFang SC", sans-serif; margin: 0; padding: 16px; background: #f5f5f7; color: #1d1d1f; }
+  h1 { font-size: 17px; margin: 0 0 12px; }
+  .card { background: #fff; border-radius: 12px; padding: 14px 16px; margin-bottom: 12px; box-shadow: 0 1px 3px rgba(0,0,0,.06); }
+  input, button { font: inherit; padding: 7px 11px; border-radius: 8px; border: 1px solid #d2d2d7; }
+  button { background: #0071e3; color: #fff; border: none; cursor: pointer; }
+  button:disabled { background: #b8b8bd; }
+  table { width: 100%; border-collapse: collapse; }
+  td { padding: 5px 0; border-bottom: 1px solid #f0f0f2; }
+  td:last-child { text-align: right; font-variant-numeric: tabular-nums; font-weight: 600; }
+  .big { font-size: 30px; font-weight: 700; font-variant-numeric: tabular-nums; }
+  .hint { color: #86868b; font-size: 12px; }
+  pre { font: 12px/1.5 ui-monospace, Menlo, monospace; background: #fafafa; padding: 10px; border-radius: 8px; max-height: 200px; overflow: auto; margin: 0; }
+</style>
+</head>
+<body>
+<h1>端到端延迟测量 · <b>SFU 转发</b> <span class="hint" id="role"></span></h1>
+
+<div class="card">
+  <input id="room" value="sfu-room" placeholder="房间号" style="width:130px" />
+  <input id="uid" placeholder="标识" style="width:90px" />
+  <button id="btnJoin">加入</button>
+  <button id="btnLeave" disabled>离开</button>
+  <div class="hint" style="margin-top:8px">
+    音频经 mediasoup 中转（A → 服务器 → B），检测方式与 P2P 版完全一致，可直接对比。
+  </div>
+</div>
+
+<div class="card">
+  <div class="big" id="v-median">—</div>
+  <div class="hint">中位延迟（ms），共 <span id="v-n">0</span> 个样本</div>
+</div>
+
+<div class="card">
+  <table>
+    <tr><td>最小</td><td id="v-min">—</td></tr>
+    <tr><td>P95</td><td id="v-p95">—</td></tr>
+    <tr><td>最大</td><td id="v-max">—</td></tr>
+    <tr><td>NetEq 抖动缓冲（实测）</td><td id="v-neteq">—</td></tr>
+    <tr><td>网络 RTT（实测）</td><td id="v-rtt">—</td></tr>
+    <tr><td>校时误差（RTT/2）</td><td id="v-sync">—</td></tr>
+  </table>
+</div>
+
+<div class="card"><pre id="log"></pre></div>
+
+<script src="/mediasoup-client.js"></script>
+<script>
+const qs = new URLSearchParams(location.search);
+const SELF_FREQ = Number(qs.get('freq') || 1000);
+const PEER_FREQ = SELF_FREQ === 1000 ? 1400 : 1000;
+
+const $ = (id) => document.getElementById(id);
+const logBox = $('log');
+function log(m) {
+  const t = new Date().toLocaleTimeString('zh-CN', { hour12: false });
+  logBox.textContent += `[${t}] ${m}\n`;
+  logBox.scrollTop = logBox.scrollHeight;
+}
+
+let ws = null, ctx = null, dest = null, osc = null, toneGain = null;
+let device = null, sendTransport = null, recvTransport = null, consumer = null;
+const pendingProducers = [];   // 服务端可能在 Device 就绪前就推 newProducer，先排队
+let offsetSrv = 0, syncRttMs = 0, emitTimer = null;
+let peerEmits = [], samples = [];
+let neteqMs = 0, rttMs = 0, lastDetectAt = 0, maxPower = 0, detectCount = 0, emitCount = 0, trackFired = 0, blocks = 0;
+
+$('role').textContent = `（本端 ${SELF_FREQ}Hz → 测 ${PEER_FREQ}Hz）`;
+
+function send(o) { if (ws && ws.readyState === 1) ws.send(JSON.stringify(o)); }
+
+// 请求-响应：发一个动作，等同名的回包
+const waiters = new Map();
+function rpc(action, payload, expect) {
+  return new Promise((resolve, reject) => {
+    const tid = Math.random().toString(36).slice(2);
+    waiters.set(expect + '#' + tid, resolve);
+    send(Object.assign({ action, tid }, payload || {}));
+    setTimeout(() => { if (waiters.has(expect + '#' + tid)) { waiters.delete(expect + '#' + tid); reject(new Error(action + ' 超时')); } }, 8000);
+  });
+}
+// 服务端回包不带 tid，按类型匹配最早的一个等待者
+function settle(action, data) {
+  for (const [k, resolve] of waiters) {
+    if (k.startsWith(action + '#')) { waiters.delete(k); resolve(data); return true; }
+  }
+  return false;
+}
+
+const timeWaiters = new Map();
+async function syncClock() {
+  let best = null;
+  for (let i = 0; i < 6; i++) {
+    const t1 = Date.now();
+    const r = await new Promise((resolve) => {
+      const key = 'k' + t1 + '_' + i;
+      timeWaiters.set(key, resolve);
+      send({ action: 'time', t1, key });
+      setTimeout(() => { if (timeWaiters.has(key)) { timeWaiters.delete(key); resolve(null); } }, 2000);
+    });
+    const t4 = Date.now();
+    if (!r) continue;
+    const rtt = t4 - t1, offset = r.t - (t1 + t4) / 2;
+    if (!best || rtt < best.rtt) best = { rtt, offset };
+  }
+  if (best) {
+    offsetSrv = best.offset; syncRttMs = best.rtt;
+    $('v-sync').textContent = (best.rtt / 2).toFixed(1) + ' ms';
+    log(`校时完成：偏移 ${best.offset.toFixed(1)}ms，RTT ${best.rtt}ms`);
+  }
+}
+
+// ---------------- 检测（与 P2P 版一致） ----------------
+function attachDetector(stream) {
+  const src = ctx.createMediaStreamSource(stream);
+  const mute = ctx.createGain(); mute.gain.value = 0;
+
+  const workletCode = `
+    class ToneDetector extends AudioWorkletProcessor {
+      constructor(options) {
+        super();
+        const p = options.processorOptions || {};
+        this.freq = p.freq; this.sr = p.sr;
+        this.c = 2 * Math.cos(2 * Math.PI * this.freq / this.sr);
+        this.powers = []; this.last = -1;
+      }
+      process(inputs) {
+        const ch = inputs[0] && inputs[0][0];
+        if (ch && ch.length) {
+          let s1 = 0, s2 = 0;
+          for (let i = 0; i < ch.length; i++) { const s0 = ch[i] + this.c * s1 - s2; s2 = s1; s1 = s0; }
+          const p = (s1 * s1 + s2 * s2 - this.c * s1 * s2) / (ch.length * ch.length);
+          this.powers.push(p); if (this.powers.length > 80) this.powers.shift();
+          const sorted = this.powers.slice().sort((a, b) => a - b);
+          const floor = sorted[Math.floor(sorted.length * 0.2)] || 0;
+          const t = currentTime;
+          if (p > Math.max(floor * 8, 3e-6) && t - this.last > 0.5) {
+            this.last = t;
+            this.port.postMessage({ t, p });
+          }
+        }
+        return true;
+      }
+    }
+    registerProcessor('tone-detector', ToneDetector);`;
+
+  const url = URL.createObjectURL(new Blob([workletCode], { type: 'application/javascript' }));
+  ctx.audioWorklet.addModule(url).then(() => {
+    const node = new AudioWorkletNode(ctx, 'tone-detector', { processorOptions: { freq: PEER_FREQ, sr: ctx.sampleRate } });
+    node.port.onmessage = (e) => {
+      blocks++;
+      if (e.data.p > maxPower) maxPower = e.data.p;
+      const tDetect = Date.now() - (ctx.currentTime - e.data.t) * 1000;
+      if (tDetect - lastDetectAt < 500) return;
+      lastDetectAt = tDetect; detectCount++;
+      onDetect(tDetect);
+    };
+    src.connect(node);
+    node.connect(mute); mute.connect(ctx.destination);
+    log('已挂上检测器，监听 ' + PEER_FREQ + 'Hz');
+  }).catch((err) => log('AudioWorklet 加载失败: ' + err.message));
+}
+
+function onDetect(tLocal) {
+  const tSrv = tLocal + offsetSrv;
+  let pick = null;
+  for (let i = peerEmits.length - 1; i >= 0; i--) {
+    const e = peerEmits[i];
+    if (e.used) continue;
+    const d = tSrv - e.t;
+    if (d > -50 && d < 5000) { pick = e; break; }
+  }
+  if (!pick) { log('检测到音但没匹配到打点事件'); return; }
+  pick.used = true;
+  const d = tSrv - pick.t;
+  samples.push(d);
+  log(`测得 ${d.toFixed(1)} ms（第 ${samples.length} 个）`);
+  render();
+}
+
+function pct(arr, p) {
+  if (!arr.length) return 0;
+  const s = [...arr].sort((a, b) => a - b);
+  return s[Math.min(s.length - 1, Math.floor(s.length * p))];
+}
+function render() {
+  if (!samples.length) return;
+  const s = [...samples].sort((a, b) => a - b);
+  $('v-median').textContent = s[Math.floor(s.length / 2)].toFixed(0) + ' ms';
+  $('v-n').textContent = samples.length;
+  $('v-min').textContent = s[0].toFixed(1) + ' ms';
+  $('v-p95').textContent = pct(samples, 0.95).toFixed(1) + ' ms';
+  $('v-max').textContent = s[s.length - 1].toFixed(1) + ' ms';
+  $('v-neteq').textContent = neteqMs ? neteqMs.toFixed(1) + ' ms' : '—';
+  $('v-rtt').textContent = rttMs ? rttMs.toFixed(1) + ' ms' : '—';
+}
+
+async function pullStats() {
+  try {
+    const pc = recvTransport && recvTransport._handler && recvTransport._handler._pc;
+    if (!pc) return;
+    const rep = await pc.getStats();
+    rep.forEach((r) => {
+      if (r.type === 'inbound-rtp' && r.kind === 'audio' && r.jitterBufferEmittedCount > 0) {
+        neteqMs = (r.jitterBufferDelay / r.jitterBufferEmittedCount) * 1000;
+      }
+      if (r.type === 'candidate-pair' && r.state === 'succeeded' && r.currentRoundTripTime != null) {
+        rttMs = r.currentRoundTripTime * 1000;
+      }
+    });
+    render();
+  } catch (e) {}
+}
+
+async function join() {
+  const room = $('room').value.trim() || 'sfu-room';
+  const uid = $('uid').value.trim() || ('s' + SELF_FREQ);
+  const useSilent = qs.get('silent') === '1';
+
+  ctx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 48000 });
+  await ctx.resume();
+
+  dest = ctx.createMediaStreamDestination();
+  if (useSilent) {
+    const silence = ctx.createConstantSource();
+    silence.offset.value = 0; silence.connect(dest); silence.start();
+  } else {
+    const mic = await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false, channelCount: 1, sampleRate: 48000 },
+      video: false,
+    });
+    ctx.createMediaStreamSource(mic).connect(dest);
+  }
+  osc = ctx.createOscillator(); osc.type = 'sine'; osc.frequency.value = SELF_FREQ;
+  toneGain = ctx.createGain(); toneGain.gain.value = 0;
+  osc.connect(toneGain); toneGain.connect(dest); osc.start();
+
+  ws = new WebSocket((location.protocol === 'https:' ? 'wss' : 'ws') + '://' + location.host);
+  ws.onopen = () => onOpen(room, uid);
+  ws.onclose = () => log('信令断开');
+  ws.onmessage = async (e) => {
+    const m = JSON.parse(e.data);
+    if (m.action === 'time') {
+      const w = timeWaiters.get(m.key);
+      if (w) { timeWaiters.delete(m.key); w(m); }
+      return;
+    }
+    if (settle(m.action, m.data)) return;
+    if (m.action === 'newProducer') {
+      log('对端有音源: ' + m.data.producerId);
+      if (recvTransport) await consume(m.data.producerId);
+      else pendingProducers.push(m.data.producerId);
+    } else if (m.action === 'signal') {
+      const d = m.data || {};
+      if (d.type === 'marker' && d.freq === PEER_FREQ) {
+        peerEmits.push({ t: d.t, used: false });
+        if (peerEmits.length > 20) peerEmits.shift();
+      }
+    } else if (m.action === 'error') {
+      log('服务端错误: ' + m.message);
+    } else if (m.action === 'peer-left' || m.action === 'bye') {
+      log('对端离开');
+    }
+  };
+
+  $('btnJoin').disabled = true;
+  $('btnLeave').disabled = false;
+}
+
+async function onOpen(room, uid) {
+  log('信令已连接');
+  await syncClock();
+  send({ action: 'join', room, uid });
+
+  const caps = await rpc('getRouterRtpCapabilities', {}, 'routerRtpCapabilities');
+  device = new mediasoupClient.Device();
+  await device.load({ routerRtpCapabilities: caps });
+  log('Device 就绪，编解码: ' + device.recvRtpCapabilities.codecs.map((c) => c.mimeType).join(','));
+
+  // 上行
+  const pData = await rpc('createProducerTransport', {}, 'producerTransportCreated');
+  sendTransport = device.createSendTransport(pData);
+  sendTransport.on('connect', ({ dtlsParameters }, cb, errb) => {
+    rpc('connectProducerTransport', { dtlsParameters }, 'producerTransportConnected').then(() => cb()).catch(errb);
+  });
+  sendTransport.on('produce', ({ kind, rtpParameters }, cb, errb) => {
+    rpc('produce', { kind, rtpParameters }, 'produced').then((d) => cb({ id: d.id })).catch(errb);
+  });
+  await sendTransport.produce({ track: dest.stream.getAudioTracks()[0] });
+  log('已 produce 打点音轨');
+
+  // 下行
+  const cData = await rpc('createConsumerTransport', {}, 'consumerTransportCreated');
+  recvTransport = device.createRecvTransport(cData);
+  recvTransport.on('connect', ({ dtlsParameters }, cb, errb) => {
+    rpc('connectConsumerTransport', { dtlsParameters }, 'consumerTransportConnected').then(() => cb()).catch(errb);
+  });
+
+  // 补消费排队中的音源（后加入的一方会在 Device load 之前就收到 newProducer）
+  while (pendingProducers.length) {
+    await consume(pendingProducers.shift());
+  }
+
+  startEmitting();
+  setInterval(pullStats, 1000);
+}
+
+async function consume(producerId) {
+  try {
+    const d = await rpc('consume', { producerId, rtpCapabilities: device.rtpCapabilities }, 'consumed');
+    consumer = await recvTransport.consume({ id: d.id, producerId: d.producerId, kind: d.kind, rtpParameters: d.rtpParameters });
+    trackFired++;
+    const st = new MediaStream([consumer.track]);
+    const el = document.createElement('audio');
+    el.autoplay = true; el.muted = true; el.playsInline = true; el.srcObject = st;
+    document.body.appendChild(el);
+    el.play().catch(() => {});
+    log('已 consume 远端音轨');
+    attachDetector(st);
+  } catch (e) {
+    log('consume 失败: ' + e.message);
+  }
+}
+
+function startEmitting() {
+  if (emitTimer) return;
+  emitTimer = setInterval(() => {
+    if (!ctx || !toneGain) return;
+    const t0 = ctx.currentTime + 0.05;
+    toneGain.gain.cancelScheduledValues(t0);
+    toneGain.gain.setValueAtTime(0, t0);
+    toneGain.gain.linearRampToValueAtTime(0.5, t0 + 0.004);
+    toneGain.gain.setValueAtTime(0.5, t0 + 0.036);
+    toneGain.gain.linearRampToValueAtTime(0, t0 + 0.046);
+    const tSrv = Date.now() + offsetSrv + (t0 - ctx.currentTime) * 1000;
+    emitCount++;
+    send({ action: 'signal', data: { type: 'marker', freq: SELF_FREQ, t: Math.round(tSrv) } });
+  }, 1200);
+  log('开始发打点音 ' + SELF_FREQ + 'Hz');
+}
+
+function leave() {
+  if (emitTimer) { clearInterval(emitTimer); emitTimer = null; }
+  if (ws) { try { send({ action: 'bye' }); ws.close(); } catch (e) {} ws = null; }
+  [sendTransport, recvTransport].forEach((t) => { try { t && t.close(); } catch (e) {} });
+  if (ctx) { try { ctx.close(); } catch (e) {} ctx = null; }
+  $('btnJoin').disabled = false;
+  $('btnLeave').disabled = true;
+}
+
+$('btnJoin').onclick = () => join().catch((e) => log('加入失败: ' + e.message));
+$('btnLeave').onclick = leave;
+
+window.__lat = {
+  samples: () => samples.slice(),
+  debug: () => ({ emitCount, peerEmits: peerEmits.length, detections: detectCount, blocks, trackFired, neteqMs, rttMs, offsetSrv, syncRttMs }),
+  summary: () => {
+    if (!samples.length) return { n: 0 };
+    const s = [...samples].sort((a, b) => a - b);
+    return {
+      n: s.length,
+      median: +s[Math.floor(s.length / 2)].toFixed(1),
+      min: +s[0].toFixed(1),
+      p95: +pct(s, 0.95).toFixed(1),
+      max: +s[s.length - 1].toFixed(1),
+      neteqMs: +neteqMs.toFixed(1),
+      rttMs: +rttMs.toFixed(1),
+      syncRttMs,
+    };
+  },
+};
+</script>
+</body>
+</html>
