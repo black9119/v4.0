@@ -5,9 +5,11 @@ on:
 
 jobs:
   build:
-    # macos-14 镜像已被 GitHub 下线，改用 macos-15（arm64）
+    # macos-14 镜像已被 GitHub 下线；macos-15 默认 arm64 公共队列容量紧张，
+    # 连续排队 15 分钟抢不到 runner 就失败，改用 macos-15-intel（队列更空，
+    # Xcode 交叉编译 arm64 iOS 目标不依赖宿主架构）。
     # 不自选 Xcode：镜像默认的 Xcode 才带完整的 iOS 平台，切换到旧版会报 “iOS 18.2 未安装”
-    runs-on: macos-15
+    runs-on: macos-15-intel
     steps:
       - name: Checkout source
         uses: actions/checkout@v4
