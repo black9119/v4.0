@@ -23,9 +23,9 @@ class DialerScreen extends StatefulWidget {
 }
 
 class _DialerScreenState extends State<DialerScreen> {
-  static const Color _bg = Color(0xFF000000);
-  static const Color _blue = Color(0xFF0A84FF);
-  static const Color _grey = Color(0xFF7D7D7D); // 实测原生底栏未选中色 #7D7D7D
+  static const Color _bg = Color(0xFFFFFFFF);
+  static const Color _blue = Color(0xFF007AFF);
+  static const Color _grey = Color(0xFF8A8A8E); // 原生底栏未选中灰
 
   String _input = '';
   int _tab = 3;
@@ -92,15 +92,11 @@ class _DialerScreenState extends State<DialerScreen> {
 
   @override
   Widget build(BuildContext context) {
-    // 最近通话 / 通讯录是滚动列表，原生底栏为半透明深灰材质 + 顶部分隔线；
-    // 其余页面（收藏、拨号、语音留言）为纯黑底。
-    // 最近通话 / 通讯录是滚动列表：页面本身仍是纯黑，只有底部 TabBar 与
-    // 底部安全区铺一层原生深灰材质（带顶部分隔线）；其余页面底栏纯黑。
-    final List<Color>? barColors = _tab == 1
-        ? const <Color>[Color(0xFF232325), Color(0xFF1A1A1A)]
-        : (_tab == 2
-            ? const <Color>[Color(0xFF181818), Color(0xFF141414)]
-            : null);
+    // 最近通话 / 通讯录是滚动列表，原生底栏为半透明浅灰材质 + 顶部分隔线；
+    // 其余页面（收藏、拨号、语音留言）为纯白底。
+    final List<Color>? barColors = (_tab == 1 || _tab == 2)
+        ? const <Color>[Color(0xFFF9F9F9), Color(0xFFF2F2F7)]
+        : null;
     return Scaffold(
       backgroundColor: _bg,
       body: Stack(
@@ -119,7 +115,7 @@ class _DialerScreenState extends State<DialerScreen> {
                     colors: barColors,
                   ),
                   border: const Border(
-                    top: BorderSide(color: Color(0xFF2A2A2C), width: 0.5),
+                    top: BorderSide(color: Color(0xFFE5E5EA), width: 0.5),
                   ),
                 ),
               ),
@@ -224,7 +220,7 @@ class _DialerScreenState extends State<DialerScreen> {
                           pressedScale: 0.93,
                           child: Icon(
                             CupertinoIcons.delete_left,
-                            color: Colors.white,
+                            color: Colors.black,
                             size: 28 * s,
                           ),
                         ),
@@ -258,7 +254,7 @@ class _DialerScreenState extends State<DialerScreen> {
                   _input,
                   maxLines: 1,
                   style: TextStyle(
-                    color: Colors.white,
+                    color: Colors.black,
                     fontFamily: AppFonts.displayFamily,
                     fontSize: 40 * s,
                     fontWeight: FontWeight.w300,
@@ -311,11 +307,11 @@ class _DialerScreenState extends State<DialerScreen> {
             width: 30 * s,
             height: 30 * s,
             decoration: const BoxDecoration(
-              color: Color(0xFF3A3A3C),
+              color: Color(0xFFE5E5EA),
               shape: BoxShape.circle,
             ),
             child: Icon(CupertinoIcons.person_crop_circle,
-                color: const Color(0xFFB0B0B5), size: 18 * s),
+                color: const Color(0xFF8A8A8E), size: 18 * s),
           ),
           SizedBox(width: 8 * s),
           Expanded(
@@ -323,7 +319,7 @@ class _DialerScreenState extends State<DialerScreen> {
               _input,
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
-              style: TextStyle(color: const Color(0xFFB0B0B5), fontSize: 14 * s),
+              style: TextStyle(color: const Color(0xFF8A8A8E), fontSize: 14 * s),
             ),
           ),
         ],

@@ -45,7 +45,7 @@ class FavoritesView extends StatelessWidget {
               const Text(
                 '个人收藏',
                 style: TextStyle(
-                  color: Colors.white,
+                  color: Colors.black,
                   fontFamily: AppFonts.family,
                   fontFamilyFallback: AppFonts.fallback,
                   fontSize: 17,

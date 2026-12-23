@@ -99,7 +99,7 @@ class ContactsView extends StatelessWidget {
                   Text(
                     '我的名片',
                     style: TextStyle(
-                      color: Colors.white,
+                      color: Colors.black,
                       fontFamily: AppFonts.family,
                       fontFamilyFallback: AppFonts.fallback,
                       fontSize: 20,

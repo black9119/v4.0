@@ -16,7 +16,7 @@ class RecordsScreen extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      backgroundColor: Colors.black,
+      backgroundColor: Colors.white,
       body: SafeArea(child: const RecentCallsView()),
     );
   }
@@ -33,8 +33,8 @@ class _RecentCallsViewState extends State<RecentCallsView> {
   static const Color _blue = IosTheme.blue;
   static const Color _grey = IosTheme.grey;
   static const Color _red = IosTheme.red;
-  static const Color _separator = Color(0xFF323232);
-  static const Color _badgeBg = Color(0xFF464548);
+  static const Color _separator = Color(0xFFE5E5EA);
+  static const Color _badgeBg = Color(0xFFE5E5EA);
 
   // 原生实测（414×896pt）
   static const double _rowHeight = 69.5;
@@ -194,7 +194,7 @@ class _RecentCallsViewState extends State<RecentCallsView> {
                   width: 71,
                   height: 27.5,
                   decoration: BoxDecoration(
-                    color: const Color(0xFF5B5A5F),
+                    color: Colors.white,
                     borderRadius: BorderRadius.circular(14),
                   ),
                 ),
@@ -202,7 +202,7 @@ class _RecentCallsViewState extends State<RecentCallsView> {
             Text(
               text,
               style: TextStyle(
-                color: Colors.white,
+                color: Colors.black,
                 fontFamily: AppFonts.family,
                 fontFamilyFallback: AppFonts.fallback,
                 fontSize: 13,
@@ -279,7 +279,7 @@ class _RecentCallsViewState extends State<RecentCallsView> {
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
                               style: TextStyle(
-                                color: missed ? _red : Colors.white,
+                                color: missed ? _red : Colors.black,
                                 fontFamily: AppFonts.family,
                                 fontFamilyFallback: AppFonts.fallback,
                                 fontSize: 16,
@@ -295,13 +295,15 @@ class _RecentCallsViewState extends State<RecentCallsView> {
                           height: 20,
                           child: Row(
                             children: <Widget>[
-                              // 原生：接通/拨出的记录前面带电话方向小图标；未接不显示
+                              // 原生：接通/拨出的记录前面带电话方向小图标（实心）；未接不显示
                               if (!missed) ...<Widget>[
-                                const SizedBox(
+                                SizedBox(
                                   width: 14,
                                   child: Center(
                                     child: Icon(
-                                      CupertinoIcons.phone_arrow_up_right,
+                                      record.direction == 'in'
+                                          ? CupertinoIcons.phone_fill_arrow_down_left
+                                          : CupertinoIcons.phone_fill_arrow_up_right,
                                       color: _grey,
                                       size: 12.5,
                                     ),

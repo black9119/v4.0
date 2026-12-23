@@ -3,14 +3,15 @@ import 'package:flutter/material.dart';
 
 import 'app_fonts.dart';
 
-/// iOS 原生 Phone 界面的共用色值 / 控件（按 414×896pt 原生截图实测）。
+/// iOS 原生 Phone 界面的共用色值 / 控件。
+/// 浅色模式（iOS 12 无深色模式，原生 Phone 为白色背景）。
 class IosTheme {
-  static const Color blue = Color(0xFF0A84FF);
-  static const Color grey = Color(0xFF8E8E93);
-  static const Color dimGrey = Color(0xFF666666);
+  static const Color blue = Color(0xFF007AFF); // iOS 系统蓝
+  static const Color grey = Color(0xFF8A8A8E); // systemGray
+  static const Color dimGrey = Color(0xFF8A8A8E);
   static const Color red = Color(0xFFFF3B30);
-  static const Color field = Color(0xFF1C1C1E);
-  static const Color separator = Color(0xFF333333);
+  static const Color field = Color(0xFFEEEEF0); // 搜索框/分段控件浅灰底
+  static const Color separator = Color(0xFFE5E5EA); // 浅色分隔线
 
   static const TextStyle navBlue = TextStyle(
     color: blue,
@@ -23,7 +24,7 @@ class IosTheme {
   );
 
   static const TextStyle largeTitle = TextStyle(
-    color: Colors.white,
+    color: Colors.black,
     fontFamily: AppFonts.displayFamily,
     fontFamilyFallback: AppFonts.fallback,
     fontSize: 34,
@@ -80,7 +81,7 @@ class IosSearchBar extends StatelessWidget {
                     controller: controller,
                     onChanged: onChanged,
                     style: const TextStyle(
-                      color: Colors.white,
+                      color: Colors.black,
                       fontFamily: AppFonts.family,
                       fontFamilyFallback: AppFonts.fallback,
                       fontSize: 17,

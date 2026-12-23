@@ -14,9 +14,9 @@ class SettingsScreen extends StatefulWidget {
 }
 
 class _SettingsScreenState extends State<SettingsScreen> {
-  static const Color _blue = Color(0xFF0A84FF);
-  static const Color _grey = Color(0xFF8E8E93);
-  static const Color _card = Color(0xFF1C1C1E);
+  static const Color _blue = Color(0xFF007AFF);
+  static const Color _grey = Color(0xFF8A8A8E);
+  static const Color _card = Color(0xFFF2F2F7);
 
   String _role = 'A';
   String _port = '副号';
@@ -44,15 +44,15 @@ class _SettingsScreenState extends State<SettingsScreen> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      backgroundColor: Colors.black,
+      backgroundColor: Colors.white,
       appBar: AppBar(
-        backgroundColor: Colors.black,
+        backgroundColor: Colors.white,
         elevation: 0,
         centerTitle: true,
         iconTheme: const IconThemeData(color: _blue),
         title: const Text(
           '隐藏设置',
-          style: TextStyle(color: Colors.white, fontSize: 17),
+          style: TextStyle(color: Colors.black, fontSize: 17),
         ),
       ),
       body: ListView(
@@ -92,7 +92,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   padding:
                       const EdgeInsets.symmetric(horizontal: 18, vertical: 10),
                   decoration: BoxDecoration(
-                    color: selected ? const Color(0xFF2C2C2E) : _card,
+                    color: selected ? const Color(0xFFE5E5EA) : _card,
                     borderRadius: BorderRadius.circular(10),
                     border: Border.all(
                       color: selected ? _blue : Colors.transparent,
@@ -110,7 +110,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       Text(
                         port,
                         style: TextStyle(
-                          color: selected ? Colors.white : const Color(0xFFB0B0B5),
+                          color: selected ? Colors.black : const Color(0xFF8A8A8E),
                           fontSize: 14,
                         ),
                       ),
@@ -176,7 +176,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   Text(
                     title,
                     style: const TextStyle(
-                      color: Colors.white,
+                      color: Colors.black,
                       fontSize: 16,
                       fontWeight: FontWeight.w600,
                     ),

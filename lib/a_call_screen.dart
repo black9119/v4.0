@@ -33,9 +33,9 @@ class ACallScreen extends StatefulWidget {
 }
 
 class _ACallScreenState extends State<ACallScreen> {
-  static const Color _btnBg = Color(0xFF3A3A3C);
-  static const Color _grey = Color(0xFF8E8E93);
-  static const Color _dim = Color(0xFF5A5A5E);
+  static const Color _btnBg = Color(0xFFE4E4E7);
+  static const Color _grey = Color(0xFF8A8A8E);
+  static const Color _dim = Color(0xFF8A8A8E);
   static const Color _red = Color(0xFFFF3B30);
 
   final ZegoService _zego = ZegoService();
@@ -234,7 +234,7 @@ class _ACallScreenState extends State<ACallScreen> {
     Navigator.of(context).push(
       MaterialPageRoute<void>(
         builder: (BuildContext c) => const Scaffold(
-          backgroundColor: Colors.black,
+          backgroundColor: Colors.white,
           body: SafeArea(child: ContactsView()),
         ),
       ),
@@ -296,7 +296,7 @@ class _ACallScreenState extends State<ACallScreen> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      backgroundColor: Colors.black,
+      backgroundColor: Colors.white,
       body: CallBackground(
         child: SafeArea(
           child: _showKeypad ? _buildKeypadUI() : _buildCallUI(),
@@ -316,7 +316,7 @@ class _ACallScreenState extends State<ACallScreen> {
             children: const <Widget>[
               Spacer(),
               // 原生右上角：信息图标（i）
-              Icon(CupertinoIcons.info_circle, color: Colors.white, size: 24),
+              Icon(CupertinoIcons.info_circle, color: Colors.black, size: 24),
             ],
           ),
         ),
@@ -370,7 +370,7 @@ class _ACallScreenState extends State<ACallScreen> {
               widget.number,
               maxLines: 1,
               style: const TextStyle(
-                color: Colors.white,
+                color: Colors.black,
                 fontFamily: AppFonts.displayFamily,
                 fontSize: 36,
                 fontWeight: FontWeight.w600,
@@ -429,13 +429,13 @@ class _ACallScreenState extends State<ACallScreen> {
         children: <Widget>[
           GlassCircle(
             size: 78,
-            tint: enabled ? const Color(0x24FFFFFF) : const Color(0x0FFFFFFF),
+            tint: const Color(0xFFE5E5EA),
             blur: 24,
             child: Icon(
               icon,
               color: !enabled
                   ? _dim
-                  : (active ? const Color(0xFF34C759) : Colors.white),
+                  : (active ? const Color(0xFF34C759) : Colors.black),
               size: 32,
             ),
           ),
@@ -443,7 +443,7 @@ class _ACallScreenState extends State<ACallScreen> {
           Text(
             label,
             style: TextStyle(
-              color: enabled ? Colors.white : _dim,
+              color: enabled ? Colors.black : _dim,
               fontSize: 13,
             ),
           ),
@@ -468,7 +468,7 @@ class _ACallScreenState extends State<ACallScreen> {
             child: const Icon(CupertinoIcons.phone_down_fill, color: Colors.white, size: 38),
           ),
           const SizedBox(height: 8),
-          const Text('结束', style: TextStyle(color: Colors.white, fontSize: 13)),
+          const Text('结束', style: TextStyle(color: Colors.black, fontSize: 13)),
         ],
       ),
     );
@@ -484,7 +484,7 @@ class _ACallScreenState extends State<ACallScreen> {
           child: Row(
             children: <Widget>[
               Spacer(),
-              Icon(CupertinoIcons.info_circle, color: Colors.white, size: 24),
+              Icon(CupertinoIcons.info_circle, color: Colors.black, size: 24),
             ],
           ),
         ),
@@ -524,7 +524,7 @@ class _ACallScreenState extends State<ACallScreen> {
                   onTap: () => setState(() => _showKeypad = false),
                   child: const Text(
                     '隐藏拨号键盘',
-                    style: TextStyle(color: Colors.white, fontSize: 15),
+                    style: TextStyle(color: Colors.black, fontSize: 15),
                   ),
                 ),
               ),

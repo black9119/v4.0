@@ -8,7 +8,7 @@ import 'dialer_screen.dart';
 import 'globals.dart';
 import 'package:rb_voice/rb_voice.dart';
 
-const String kBuildTag = 'v422+71';
+const String kBuildTag = 'v423+72';
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -28,8 +28,8 @@ class MyApp extends StatelessWidget {
       title: '电话',
       debugShowCheckedModeBanner: false,
       theme: ThemeData(
-        brightness: Brightness.dark,
-        scaffoldBackgroundColor: Colors.black,
+        brightness: Brightness.light,
+        scaffoldBackgroundColor: Colors.white,
         // 100% SF 字形：useSF=true 时用打包的 SF Pro Text，中文回退苹方
         fontFamily: AppFonts.family,
         fontFamilyFallback: AppFonts.fallback,
@@ -37,7 +37,7 @@ class MyApp extends StatelessWidget {
         splashFactory: NoSplash.splashFactory,
         splashColor: Colors.transparent,
         highlightColor: Colors.transparent,
-        colorScheme: const ColorScheme.dark(primary: Color(0xFF0A84FF)),
+        colorScheme: const ColorScheme.light(primary: Color(0xFF007AFF)),
         snackBarTheme: const SnackBarThemeData(
           backgroundColor: Color(0xFF2C2C2E),
           contentTextStyle: TextStyle(color: Colors.white, fontSize: 14),

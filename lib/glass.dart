@@ -61,7 +61,7 @@ class GlassPanel extends StatelessWidget {
   }
 }
 
-/// 通话页深灰渐变背景（让毛玻璃有层次可模糊）
+/// 通话页背景（iOS 12 浅色模式为纯白）
 class CallBackground extends StatelessWidget {
   final Widget child;
 
@@ -75,10 +75,10 @@ class CallBackground extends StatelessWidget {
           begin: Alignment.topCenter,
           end: Alignment.bottomCenter,
           colors: <Color>[
-            Color(0xFF3C3C41),
-            Color(0xFF2C2C30),
-            Color(0xFF1C1C1E),
-            Color(0xFF161618),
+            Color(0xFFFFFFFF),
+            Color(0xFFFFFFFF),
+            Color(0xFFFFFFFF),
+            Color(0xFFF2F2F7),
           ],
           stops: <double>[0.0, 0.26, 0.62, 1.0],
         ),

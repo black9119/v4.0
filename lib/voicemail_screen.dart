@@ -11,7 +11,7 @@ import 'ios_ui.dart';
 class VoicemailView extends StatelessWidget {
   const VoicemailView({super.key});
 
-  static const Color _line = Color(0xFF333333);
+  static const Color _line = Color(0xFFE5E5EA);
 
   @override
   Widget build(BuildContext context) {
@@ -65,7 +65,7 @@ class VoicemailView extends StatelessWidget {
               child: const Text(
                 '呼叫',
                 style: TextStyle(
-                  color: Colors.white,
+                  color: Colors.black,
                   fontFamily: AppFonts.family,
                   fontFamilyFallback: AppFonts.fallback,
                   fontSize: 17,
@@ -111,7 +111,7 @@ class VoicemailView extends StatelessWidget {
           right: 0,
           top: 141,
           height: 0.5,
-          child: Container(color: const Color(0xFF343434)),
+          child: Container(color: const Color(0xFFE5E5EA)),
         ),
 
         // 已删除的留言行（高 44，17pt 白）
@@ -129,7 +129,7 @@ class VoicemailView extends StatelessWidget {
                   child: Text(
                     '已删除的留言',
                     style: TextStyle(
-                      color: Colors.white,
+                      color: Colors.black,
                       fontFamily: AppFonts.family,
                       fontFamilyFallback: AppFonts.fallback,
                       fontSize: 17,
@@ -197,7 +197,7 @@ class VoicemailView extends StatelessWidget {
                 width: 71,
                 height: 27.5,
                 decoration: BoxDecoration(
-                  color: const Color(0xFF5B5A5F),
+                  color: Colors.white,
                   borderRadius: BorderRadius.circular(14),
                 ),
               ),
@@ -205,7 +205,7 @@ class VoicemailView extends StatelessWidget {
           Text(
             text,
             style: TextStyle(
-              color: Colors.white,
+              color: Colors.black,
               fontFamily: AppFonts.family,
               fontFamilyFallback: AppFonts.fallback,
               fontSize: 13,
