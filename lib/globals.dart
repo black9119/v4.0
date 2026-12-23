@@ -226,6 +226,43 @@ class Globals {
     <String>['mv_liujialing', '刘嘉玲'],
   ];
 
+  /// 自动轮换序列：24 个音色按声纹向量余弦距离 + 性别交替排序，
+  /// 让相邻两个音色听感差异最大化（前半段男女交替，末段男声按音色类型错开）。
+  /// 顺序固定不变，供 B 端每次接听自动推进。
+  static const List<String> meanvc2AutoSequence = <String>[
+    'mv_huge',            // 胡歌（男·演员）
+    'mv_liangjingru',     // 梁静茹（女·歌手）
+    'mv_sabeining',       // 撒贝宁（男·主持）
+    'mv_wangxinling',     // 王心凌（女·甜嗓）
+    'mv_yueyunpeng',      // 岳云鹏（男·相声）
+    'mv_zhangmanyu',      // 张曼玉（女·演员）
+    'mv_zhaobenshan',     // 赵本山（男·东北）
+    'mv_dongqing',        // 董卿（女·主持）
+    'mv_zhangyimou',      // 张艺谋（男·导演）
+    'mv_linzhiling',      // 林志玲（女·嗲）
+    'mv_gdg',             // 郭德纲（男·相声）
+    'mv_zhoutao',         // 周涛（女·主持）
+    'mv_guyue',           // 古月（男·特型）
+    'mv_zhaoliying',      // 赵丽颖（女·演员）
+    'mv_wangyin',         // 王垠（男·作家）
+    'mv_liujialing',      // 刘嘉玲（女·演员）
+    'mv_liangchaowei',    // 梁朝伟（男·演员）
+    'mv_haixia',          // 海霞（女·播音）
+    'mv_zhaozhongxiang',  // 赵忠祥（男·播音）
+    'mv_zhangzhaozhong',  // 张召忠（男·军旅）
+    'mv_zhangjiayi',      // 张嘉译（男·低音）
+    'mv_yuqian',          // 于谦（男·相声）
+    'mv_hejiong',         // 何炅（男·主持）
+    'mv_chenzhen',        // 陈震（男·车评）
+  ];
+
+  /// 自动轮换开关：手动切回原声时关闭；切回序列音色时打开。
+  static bool autoVoiceEnabled = true;
+  /// 下一次接听应使用的序列位置（0~23，循环）。
+  static int autoVoiceIndex = 0;
+  static const String _kAutoVoiceEnabled = 'auto_voice_enabled';
+  static const String _kAutoVoiceIndex = 'auto_voice_index';
+
   /// v40：通话免提（扬声器）状态。A/B 端共享，接听推流后按这个状态重设路由，
   /// 避免「呼叫中就点了免提，对方一接通又被 startPublish 强制打回听筒」。
   static bool speakerOn = false;
@@ -313,6 +350,11 @@ class Globals {
       voiceModel = '';
       await prefs.setString(_kVoiceModel, voiceModel);
     }
+    // 自动轮换状态：开关 + 下一次接听位置
+    autoVoiceEnabled = prefs.getBool(_kAutoVoiceEnabled) ?? true;
+    final int storedIdx = prefs.getInt(_kAutoVoiceIndex) ?? 0;
+    autoVoiceIndex =
+        storedIdx >= 0 && storedIdx < meanvc2AutoSequence.length ? storedIdx : 0;
     final double? base = prefs.getDouble(_kMyBase);
     myBaseHz = (base != null && base >= 60 && base <= 400) ? base : 125.0;
     presetOffset =
@@ -343,6 +385,35 @@ class Globals {
     }
     recomputeUseNativeVoice();
     await prefs.setString(_kVoiceModel, id);
+  }
+
+  /// 接听时推进自动轮换：返回本次应使用的音色，并把序列位置前移（循环）。
+  /// 同时写入 voiceModel，下一通接听直接预热这个音色。
+  static Future<String> advanceAutoVoice() async {
+    final String id =
+        meanvc2AutoSequence[autoVoiceIndex % meanvc2AutoSequence.length];
+    autoVoiceIndex = (autoVoiceIndex + 1) % meanvc2AutoSequence.length;
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setInt(_kAutoVoiceIndex, autoVoiceIndex);
+    await saveVoiceModel(id);
+    return id;
+  }
+
+  /// 手动切换音色后对齐轮换位置：
+  /// - 选的是序列音色：从该音色位置继续顺序（下一次接听仍是它，之后顺延）；
+  /// - 选的是原声（或非法 id）：关闭自动轮换，后续接听保持原声。
+  static Future<void> syncAutoVoiceFromManual(String id) async {
+    final prefs = await SharedPreferences.getInstance();
+    final int pos = meanvc2AutoSequence.indexOf(id);
+    if (pos >= 0) {
+      autoVoiceEnabled = true;
+      autoVoiceIndex = pos;
+      await prefs.setBool(_kAutoVoiceEnabled, true);
+      await prefs.setInt(_kAutoVoiceIndex, autoVoiceIndex);
+    } else {
+      autoVoiceEnabled = false;
+      await prefs.setBool(_kAutoVoiceEnabled, false);
+    }
   }
 
   static Future<void> saveRole(String role) async {

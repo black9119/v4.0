@@ -203,6 +203,14 @@ class _BCallScreenState extends State<BCallScreen> {
     setState(() => _status = 'in_call');
     _startTimer();
     try {
+      // 自动轮换：接听前推进到序列下一个音色（手动切回原声时已关闭，不切）。
+      // 必须在预热之前完成，保证本通预热/推流用的就是新音色。
+      if (Globals.autoVoiceEnabled) {
+        final String autoId = await Globals.advanceAutoVoice();
+        RbVoice.instance.logf(
+            '接听：自动轮换音色 -> ${Globals.voiceLabel(autoId)}($autoId)');
+        if (mounted) setState(() {});
+      }
       RbVoice.instance.logf('接听：停铃声');
       await AudioManager().stop(); // 先停铃声，再开麦
       if (!_acceptStillValid(token)) return;
@@ -417,6 +425,8 @@ class _BCallScreenState extends State<BCallScreen> {
       Globals.voiceModel = id;
     });
     await Globals.saveVoiceModel(id);
+    // 手动切换后对齐自动轮换：序列音色从该位置继续，原声关闭自动轮换。
+    await Globals.syncAutoVoiceFromManual(id);
     // 只在非通话时预编译/释放模型（id 为空串=原声，原生据此释放已装载模型）。
     // 通话中永远不要触发模型装载：那会占住原生锁并重装 103MB。
     final bool publishing = _zego.isPublishing;
