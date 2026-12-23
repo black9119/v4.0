@@ -68,7 +68,14 @@ class _DialerScreenState extends State<DialerScreen> {
   }
 
   Future<void> _call() async {
-    if (_input.isEmpty) return;
+    // 未输入号码时点拨出键：把上一个呼出的号码调进号码区（重拨），不直接拨出。
+    if (_input.isEmpty) {
+      final String last = await Globals.lastOutNumber();
+      if (!mounted) return;
+      if (last.isEmpty) return;
+      setState(() => _input = last);
+      return;
+    }
     final String number = _input;
     final String recordId =
         await Globals.addCallRecord(number, direction: 'out');

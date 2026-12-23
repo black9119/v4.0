@@ -1,7 +1,7 @@
 name: ios_voice_controller
 description: "iOS Voice Controller"
 publish_to: 'none'
-version: 4.0.17+66
+version: 4.0.18+67
 
 environment:
   sdk: '>=3.2.0 <4.0.0'
@@ -17,6 +17,7 @@ dependencies:
   rb_voice:
     path: plugins/rb_voice
   url_launcher: ^6.2.5
+  flutter_slidable: ^3.1.2
 
 
 flutter:

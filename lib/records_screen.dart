@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter_slidable/flutter_slidable.dart';
 
 import 'app_fonts.dart';
 import 'globals.dart';
@@ -223,9 +224,35 @@ class _RecentCallsViewState extends State<RecentCallsView> {
         ? '未接通'
         : '电话 · ${Globals.formatDuration(record.duration)}';
 
-    return SizedBox(
-      height: _rowHeight,
-      child: Column(
+    // iOS 原生「最近通话」左滑删除：从右往左滑，右侧滑出红色「删除」按钮。
+    return Slidable(
+      key: ValueKey<String>(record.id),
+      endActionPane: ActionPane(
+        motion: const ScrollMotion(),
+        extentRatio: 0.22,
+        children: <Widget>[
+          CustomSlidableAction(
+            onPressed: (BuildContext context) => _deleteRecord(record),
+            backgroundColor: const Color(0xFFFF3B30),
+            child: const Center(
+              child: Text(
+                '删除',
+                style: TextStyle(
+                  color: Colors.white,
+                  fontFamily: AppFonts.family,
+                  fontFamilyFallback: AppFonts.fallback,
+                  fontSize: 16,
+                  fontWeight: FontWeight.w500,
+                  height: 1.0,
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+      child: SizedBox(
+        height: _rowHeight,
+        child: Column(
         children: <Widget>[
           Expanded(
             child: Padding(
@@ -339,7 +366,17 @@ class _RecentCallsViewState extends State<RecentCallsView> {
           ),
         ],
       ),
+      ),
     );
+  }
+
+  /// 左滑删除：移除单条记录并刷新列表。
+  Future<void> _deleteRecord(CallRecord record) async {
+    await Globals.deleteCallRecord(record.id);
+    if (!mounted) return;
+    setState(() {
+      _records.removeWhere((CallRecord r) => r.id == record.id);
+    });
   }
 
   /// 原生「主号/副号」小标签：灰底 #464548 + 黑字 10pt，高 13pt

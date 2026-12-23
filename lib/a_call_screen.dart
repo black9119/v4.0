@@ -320,7 +320,7 @@ class _ACallScreenState extends State<ACallScreen> {
             ],
           ),
         ),
-        const SizedBox(height: 52),
+        const SizedBox(height: 24),
         _buildNumberHeader(),
         const Spacer(),
         _buildActionGrid(),
@@ -361,7 +361,7 @@ class _ACallScreenState extends State<ACallScreen> {
             ),
           ],
         ),
-        const SizedBox(height: 8),
+        const SizedBox(height: 6),
         Padding(
           padding: const EdgeInsets.symmetric(horizontal: 24),
           child: FittedBox(
@@ -372,7 +372,7 @@ class _ACallScreenState extends State<ACallScreen> {
               style: const TextStyle(
                 color: Colors.white,
                 fontFamily: AppFonts.displayFamily,
-                fontSize: 44,
+                fontSize: 36,
                 fontWeight: FontWeight.w600,
                 letterSpacing: 1,
                 fontFeatures: <FontFeature>[FontFeature.tabularFigures()],

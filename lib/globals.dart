@@ -402,6 +402,31 @@ class Globals {
     if (changed) await prefs.setStringList(_kRecords, list);
   }
 
+  /// 删除单条通话记录（最近通话左滑删除用）。
+  static Future<void> deleteCallRecord(String id) async {
+    if (id.isEmpty) return;
+    final prefs = await SharedPreferences.getInstance();
+    final List<String> list = prefs.getStringList(_kRecords) ?? <String>[];
+    list.removeWhere((String raw) {
+      final Map<String, dynamic>? map = _tryParse(raw);
+      if (map == null) return false;
+      return (map['id'] ?? '').toString() == id;
+    });
+    await prefs.setStringList(_kRecords, list);
+  }
+
+  /// 上一个呼出的号码（拨号页空号码点拨出键 = 重拨上一号码）。
+  /// 记录列表按时间倒序存储，第一条 out 记录就是最近一次呼出。
+  static Future<String> lastOutNumber() async {
+    final List<CallRecord> list = await loadRecords();
+    for (final CallRecord r in list) {
+      if (r.direction == 'out' && r.number.isNotEmpty) {
+        return r.number;
+      }
+    }
+    return '';
+  }
+
   static Future<List<CallRecord>> loadRecords() async {
     final prefs = await SharedPreferences.getInstance();
     final List<String> list = prefs.getStringList(_kRecords) ?? <String>[];
