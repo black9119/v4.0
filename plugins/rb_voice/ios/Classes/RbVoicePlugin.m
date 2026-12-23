@@ -659,6 +659,26 @@ static int rb_perm_int(void) {
               _voice.length ? _voice : @"原声", v.length ? v : @"原声");
       return;
     }
+    // 关键修复：MeanVC2 的 content/dit/vocoder 三套 ONNX 是所有音色共享的，
+    // 换音色只动 1KB 的 spk_<短名>.f32。模型已装载时直接 set_speaker 热换声纹
+    // （<10ms），绝不销毁重载 103MB 模型 —— 旧逻辑每次切音色都 1.3 秒重载，
+    // 就是「音色切换延迟」的根源。
+    if (_mv2Ready && _mv2 && [v hasPrefix:@"mv_"]) {
+      NSString *dir = [self meanvc2ModelsDir];
+      if (dir.length > 0) {
+        NSString *oldVoice = _voice.length ? _voice : @"原声";
+        CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
+        int rc = rb_meanvc2_set_speaker(_mv2, dir.UTF8String, v.UTF8String);
+        if (rc == 1) {
+          _voice = [v copy];
+          _mv2Primed = NO;
+          rb_flog(@"switchVoice：复用已装载模型热换声纹 %@ → %@ 耗时=%.1fms",
+                  oldVoice, v, (CFAbsoluteTimeGetCurrent() - t0) * 1000.0);
+          return;
+        }
+        rb_flog(@"switchVoice：热换声纹失败 rc=%d，回退销毁重载", rc);
+      }
+    }
     // 先摘掉指针再销毁，音频线程/推理线程不会再摸到已释放的上下文
     rb_meanvc2 *oldMv2 = _mv2;
     [_engLock lock];
@@ -1452,8 +1472,11 @@ static id rb_zego_process_config(int sampleRate, int channel) {
   // 就把 210ms 前还在路上的词尾整个切掉（吞字/句尾断崖）。改为开门快、关门
   // 慢（~52ms / ~174ms），配合输入 RMS 自身的 ~100ms 释放，尾音能完整通过。
   double gateTarget;
-  const double kSil = 0.0022; // ≈ -53 dBFS：确定没人在说话
-  const double kOpen = 0.0075; // ≈ -42 dBFS：轻声说话也算
+  // v4.0.20 fix：原 kSil=0.0022 / kOpen=0.0075 关门点偏高，话尾能量一落到
+  // -42dBFS 就开始收，配合 RMS 只 ~100ms 的释放，每句话最后 100~200ms 被压掉，
+  // 就是「话尾音量变小」。阈值整体下移 + 关门更慢，让尾音完整通过。
+  const double kSil = 0.0012;  // ≈ -58 dBFS：确定没人在说话（更严格，不易误关）
+  const double kOpen = 0.0050; // ≈ -46 dBFS：轻声说话也算（原 -42 偏高）
   if (_zInRmsSm <= kSil) {
     gateTarget = 0.0;
   } else if (_zInRmsSm >= kOpen) {
@@ -1479,9 +1502,9 @@ static id rb_zego_process_config(int sampleRate, int channel) {
     // 块长 100ms、增益能跳 5 倍，听感就是"滋啦滋啦"的电流声/抽气声。
     for (int i = 0; i < n; i++) {
       _zOutGainSm += (_zOutGain - _zOutGainSm) * 0.0008;
-      // 开门 ~52ms（0.0004@48k）、关门 ~174ms（0.00012@48k）：
+      // 开门 ~52ms（0.0004@48k）、关门 ~260ms（0.00008@48k）：
       // 与 MeanVC2 ~210ms 的流式延迟匹配，不削句尾，同时静音时不漏生成底噪。
-      double coef = (gateTarget > _zGateSm) ? 0.0004 : 0.00012;
+      double coef = (gateTarget > _zGateSm) ? 0.0004 : 0.00008;
       _zGateSm += (gateTarget - _zGateSm) * coef;
       double g = _zOutGainSm * _zGateSm;
       double v = (double)src[i] * g;
@@ -1737,10 +1760,12 @@ static id rb_zego_process_config(int sampleRate, int channel) {
   // v32：门控用的"人到底有没有在说话"，必须取乘输入增益之前的原始电平。
   // 取完输入增益后的值会被 _agcGain 抬到 -20dBFS，门就永远是开的。
   // 上升快（0.5）、下落慢（0.2）：句首不被削，句尾跟着收。
+  // v4.0.20 fix：下落 0.2→0.12（释放时间 ~100ms→~160ms），话尾 RMS 多撑一段，
+  // 配合 gate 关门放缓，每句话结尾不再被门提前压掉。
   if (rms > _zInRmsSm) {
     _zInRmsSm += (rms - _zInRmsSm) * 0.5;
   } else {
-    _zInRmsSm += (rms - _zInRmsSm) * 0.2;
+    _zInRmsSm += (rms - _zInRmsSm) * 0.12;
   }
   // 只在"确实有人在说话"时调整：低于 -46dBFS 当静音处理，免得把底噪抬成噪音
   if (rms > 0.005) {
