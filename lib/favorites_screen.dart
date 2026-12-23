@@ -17,7 +17,7 @@ class FavoritesView extends StatelessWidget {
         Positioned.fill(
           child: Center(
             child: Transform.translate(
-              offset: const Offset(0, 17),
+              offset: const Offset(0, 14.5),
               child: const Text(
                 '无个人收藏',
                 textAlign: TextAlign.center,

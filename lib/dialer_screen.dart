@@ -1,5 +1,4 @@
 import 'dart:math' as math;
-import 'dart:ui' show FontFeature;
 
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
@@ -153,31 +152,10 @@ class _DialerScreenState extends State<DialerScreen> {
     }
   }
 
-  /// 其余四个 Tab 是按 iPhone XR（414×770 安全区内容高度）实测坐标写的。
-  /// 在 4.7"（375×667，iOS 12）这类小屏上原坐标会顶出屏幕/被裁掉，
-  /// 这里按设计画布等比缩小到屏幕内；XR 上比例为 1，保持原样。
-  Widget _fitDesignCanvas(Widget child) {
-    return LayoutBuilder(
-      builder: (BuildContext context, BoxConstraints c) {
-        const double dw = 414;
-        const double dh = 770;
-        final double scale = math.min(
-          1.0,
-          math.min(c.maxWidth / dw, c.maxHeight / dh),
-        );
-        return Center(
-          child: SizedBox(
-            width: dw * scale,
-            height: dh * scale,
-            child: FittedBox(
-              fit: BoxFit.contain,
-              child: SizedBox(width: dw, height: dh, child: child),
-            ),
-          ),
-        );
-      },
-    );
-  }
+  /// 其余四个 Tab 按 iOS 原生固定 pt 尺寸渲染，不做等比缩放：
+  /// 字体、图标、间距在任何屏幕（含 375×667 的 iPhone 7 / iOS 12）上都保持
+  /// 与 414×896pt 原生截图一致的点尺寸；宽度方向由 left/right 自适应。
+  Widget _fitDesignCanvas(Widget child) => child;
 
   // ================= 拨号页（严格对照 iOS 原生 Phone 图2） =================
   // 以下尺寸按 414×896pt（iPhone XR/11）截图实测换算：
