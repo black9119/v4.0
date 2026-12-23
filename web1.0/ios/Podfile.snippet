@@ -1,0 +1,24 @@
+# web1.0 依赖片段（不要直接覆盖 4.0 的 ios/Podfile，按需合并）
+#
+# 为什么不用 GoogleWebRTC：官方 pod 停在 1.1.31999（2020 年），
+# 没有 RTCAudioDevice 协议，接不了 rb_voice 的变声 PCM。
+# WebRTC-SDK 是同一份 libwebrtc 的新版二进制分发，接口一致且带自定义音频设备。
+
+platform :ios, '18.0'
+
+target 'Runner' do
+  use_frameworks!
+
+  # 4.0 原有依赖保持不动
+  # pod 'zego_express_engine'
+  # pod 'rb_voice', :path => '../plugins/rb_voice'
+
+  # web1.0 新增
+  pod 'WebRTC-SDK', '~> 125.6422.07'
+end
+
+# 合并后执行：
+#   cd ios && pod install --repo-update
+#
+# 若报找不到 WebRTC-SDK，先执行：
+#   pod repo update

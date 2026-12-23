@@ -1,0 +1,222 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Mediasoup 纯音频调试台</title>
+<style>
+  :root { --bg:#0f1115; --card:#171a21; --line:#262b36; --txt:#e6e9ef; --dim:#8b93a3; --ok:#3ddc84; --warn:#ffb020; --err:#ff5c5c; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:14px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif; background:var(--bg); color:var(--txt); }
+  .wrap { max-width:820px; margin:0 auto; padding:24px 16px 60px; }
+  h1 { font-size:20px; margin:0 0 4px; }
+  .sub { color:var(--dim); font-size:13px; margin-bottom:20px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:16px; margin-bottom:14px; }
+  .row { display:flex; gap:8px; flex-wrap:wrap; align-items:center; }
+  button { background:#2b6cf6; color:#fff; border:0; border-radius:8px; padding:9px 14px; font-size:13px; cursor:pointer; }
+  button.ghost { background:transparent; border:1px solid var(--line); color:var(--txt); }
+  button:disabled { opacity:.45; cursor:not-allowed; }
+  .status { display:flex; gap:10px; flex-wrap:wrap; margin-top:12px; font-size:12px; }
+  .pill { padding:3px 10px; border-radius:999px; border:1px solid var(--line); color:var(--dim); }
+  .pill.on { color:var(--ok); border-color:rgba(61,220,132,.4); background:rgba(61,220,132,.08); }
+  .pill.warn { color:var(--warn); border-color:rgba(255,176,32,.4); background:rgba(255,176,32,.08); }
+  .pill.err { color:var(--err); border-color:rgba(255,92,92,.4); background:rgba(255,92,92,.08); }
+  pre { background:#0b0d11; border:1px solid var(--line); border-radius:8px; padding:12px; height:250px; overflow:auto; margin:0; font-size:12px; color:#b9c2d0; }
+  .lab { color:var(--dim); font-size:12px; margin-bottom:6px; }
+  audio { width:100%; margin-top:10px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Mediasoup 纯音频调试台</h1>
+  <div class="sub">用途：验证服务端媒体通路与延迟基线。端侧变声在 App 内完成，此页只做原始麦克风收发对照。</div>
+
+  <div class="card">
+    <div class="row">
+      <button id="btnJoin">加入房间</button>
+      <button id="btnLeave" class="ghost" disabled>离开</button>
+      <button id="btnMic" class="ghost" disabled>开始说话</button>
+      <button id="btnClear" class="ghost">清空日志</button>
+    </div>
+    <div class="status">
+      <span class="pill" id="s-ws">信令 未连接</span>
+      <span class="pill" id="s-produce">上行 未建立</span>
+      <span class="pill" id="s-consume">下行 0 路</span>
+      <span class="pill" id="s-rtt">RTT —</span>
+    </div>
+    <audio id="remoteAudio" autoplay playsinline></audio>
+  </div>
+
+  <div class="card">
+    <div class="lab">运行日志</div>
+    <pre id="log"></pre>
+  </div>
+</div>
+
+<script src="https://unpkg.com/mediasoup-client@3"></script>
+<script>
+const $ = (id) => document.getElementById(id);
+const logBox = $('log');
+
+function log(msg, level) {
+  const t = new Date().toLocaleTimeString('zh-CN', { hour12: false });
+  const line = `[${t}] ${msg}`;
+  logBox.textContent += line + '\n';
+  logBox.scrollTop = logBox.scrollHeight;
+  if (level) console[level](msg); else console.log(msg);
+}
+
+function pill(id, text, cls) {
+  const el = $(id);
+  el.textContent = text;
+  el.className = 'pill' + (cls ? ' ' + cls : '');
+}
+
+const state = {
+  ws: null, device: null, sendTransport: null, recvTransport: null,
+  producer: null, consumers: new Map(), micStream: null,
+};
+
+// ---------- 信令 ----------
+function connectSignaling() {
+  return new Promise((resolve, reject) => {
+    const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+    const ws = new WebSocket(`${proto}://${location.host}`);
+    state.ws = ws;
+    const waiters = new Map();
+
+    ws.onopen = () => { pill('s-ws', '信令 已连接', 'on'); log('信令已连接'); resolve(); };
+    ws.onerror = () => reject(new Error('信令连接失败'));
+    ws.onclose = () => { pill('s-ws', '信令 已断开', 'err'); log('信令断开'); };
+    ws.onmessage = (e) => {
+      const msg = JSON.parse(e.data);
+      const w = waiters.get(msg.action);
+      if (w) { waiters.delete(msg.action); w(msg); }
+      if (msg.action === 'newProducer') {
+        log(`发现新音频源 ${msg.data.producerId}，自动订阅`);
+        consume(msg.data.producerId).catch((err) => log('订阅失败: ' + err.message, 'error'));
+      }
+      if (msg.action === 'error') log('服务端错误: ' + msg.message, 'error');
+    };
+
+    state.request = (action, payload = {}, expect) => new Promise((res, rej) => {
+      const timer = setTimeout(() => rej(new Error(action + ' 超时')), 10000);
+      waiters.set(expect, (m) => { clearTimeout(timer); res(m); });
+      ws.send(JSON.stringify({ action, ...payload }));
+    });
+  });
+}
+
+// ---------- 主流程 ----------
+async function join() {
+  await connectSignaling();
+
+  const caps = await state.request('getRouterRtpCapabilities', {}, 'routerRtpCapabilities');
+  state.device = new mediasoupClient.Device();
+  await state.device.load({ routerRtpCapabilities: caps.data });
+  log('设备加载完成，canProduce(audio)=' + state.device.canProduce('audio'));
+
+  // 上行传输
+  const pt = await state.request('createProducerTransport', {}, 'producerTransportCreated');
+  state.sendTransport = state.device.createSendTransport(pt.data);
+  state.sendTransport.on('connect', ({ dtlsParameters }, cb, errb) => {
+    state.request('connectProducerTransport', { dtlsParameters }, 'producerTransportConnected')
+      .then(() => cb()).catch(errb);
+  });
+  state.sendTransport.on('produce', ({ kind, rtpParameters }, cb, errb) => {
+    state.request('produce', { kind, rtpParameters }, 'produced')
+      .then((m) => cb({ id: m.data.id })).catch(errb);
+  });
+  state.sendTransport.on('connectionstatechange', (s) => {
+    log('上行传输状态: ' + s);
+    if (s === 'connected') pill('s-produce', '上行 已连通', 'on');
+    if (s === 'failed') pill('s-produce', '上行 失败', 'err');
+  });
+  log('上行传输已创建 ' + pt.data.id);
+
+  // 下行传输
+  const ct = await state.request('createConsumerTransport', {}, 'consumerTransportCreated');
+  state.recvTransport = state.device.createRecvTransport(ct.data);
+  state.recvTransport.on('connect', ({ dtlsParameters }, cb, errb) => {
+    state.request('connectConsumerTransport', { dtlsParameters }, 'consumerTransportConnected')
+      .then(() => cb()).catch(errb);
+  });
+
+  const peers = await state.request('getPeers', {}, 'peers');
+  for (const pid of peers.data) log('房间内已有 peer: ' + pid);
+
+  $('btnMic').disabled = false;
+  $('btnLeave').disabled = false;
+  $('btnJoin').disabled = true;
+
+  startRttProbe();
+}
+
+async function startMic() {
+  const stream = await navigator.mediaDevices.getUserMedia({
+    audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1, sampleRate: 48000 },
+    video: false,
+  });
+  state.micStream = stream;
+  const track = stream.getAudioTracks()[0];
+  state.producer = await state.sendTransport.produce({ track, encodings: [{ maxBitrate: 32000, dtx: true }] });
+  log('开始发送音频，producerId=' + state.producer.id);
+  pill('s-produce', '上行 发送中', 'on');
+  $('btnMic').disabled = true;
+}
+
+async function consume(producerId) {
+  if (state.consumers.has(producerId)) return;
+  const res = await state.request('consume', {
+    producerId,
+    rtpCapabilities: state.device.rtpCapabilities,
+  }, 'consumed');
+
+  const consumer = await state.recvTransport.consume({
+    id: res.data.id,
+    producerId: res.data.producerId,
+    kind: res.data.kind,
+    rtpParameters: res.data.rtpParameters,
+  });
+  state.consumers.set(producerId, consumer);
+
+  const el = $('remoteAudio');
+  if (!el.srcObject) el.srcObject = new MediaStream();
+  el.srcObject.addTrack(consumer.track);
+  await el.play().catch(() => log('浏览器阻止自动播放，请手动点一下页面'));
+
+  consumer.on('trackended', () => log('远端音频源结束'));
+  log('已订阅远端音频 ' + consumer.id + '，下行 ' + state.consumers.size + ' 路');
+  pill('s-consume', '下行 ' + state.consumers.size + ' 路', 'on');
+}
+
+function startRttProbe() {
+  setInterval(async () => {
+    if (!state.ws || state.ws.readyState !== 1) return;
+    const t = performance.now();
+    try {
+      await state.request('ping', { ts: t }, 'pong');
+      const rtt = Math.round(performance.now() - t);
+      pill('s-rtt', 'RTT ' + rtt + 'ms', rtt < 100 ? 'on' : rtt < 250 ? 'warn' : 'err');
+    } catch (_) {}
+  }, 3000);
+}
+
+function leave() {
+  if (state.producer) state.producer.close();
+  for (const c of state.consumers.values()) c.close();
+  state.consumers.clear();
+  if (state.micStream) state.micStream.getTracks().forEach((t) => t.stop());
+  if (state.sendTransport) state.sendTransport.close();
+  if (state.recvTransport) state.recvTransport.close();
+  if (state.ws) state.ws.close();
+  location.reload();
+}
+
+$('btnJoin').onclick = () => join().catch((e) => { log('加入失败: ' + e.message, 'error'); pill('s-ws', '信令 失败', 'err'); });
+$('btnMic').onclick = () => startMic().catch((e) => log('麦克风失败: ' + e.message, 'error'));
+$('btnLeave').onclick = leave;
+$('btnClear').onclick = () => { logBox.textContent = ''; };
+</script>
+</body>
+</html>

@@ -1,0 +1,193 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>web1.0 · P2P 音频调试台</title>
+<style>
+  :root { --bg:#0f1115; --card:#171a21; --line:#262b36; --txt:#e6e9ef; --dim:#8b93a3; --ok:#3ddc84; --warn:#ffb020; --err:#ff5c5c; }
+  * { box-sizing:border-box; }
+  body { margin:0; font:14px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif; background:var(--bg); color:var(--txt); }
+  .wrap { max-width:780px; margin:0 auto; padding:22px 16px 60px; }
+  h1 { font-size:19px; margin:0 0 4px; }
+  .sub { color:var(--dim); font-size:12px; margin-bottom:18px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:14px; margin-bottom:12px; }
+  .row { display:flex; gap:8px; flex-wrap:wrap; align-items:center; }
+  input { background:#0b0d11; border:1px solid var(--line); color:var(--txt); border-radius:8px; padding:8px 10px; font-size:13px; width:150px; }
+  button { background:#2b6cf6; color:#fff; border:0; border-radius:8px; padding:8px 14px; font-size:13px; cursor:pointer; }
+  button.ghost { background:transparent; border:1px solid var(--line); color:var(--txt); }
+  button:disabled { opacity:.4; cursor:not-allowed; }
+  .status { display:flex; gap:8px; flex-wrap:wrap; margin-top:12px; font-size:12px; }
+  .pill { padding:3px 10px; border-radius:999px; border:1px solid var(--line); color:var(--dim); }
+  .pill.on { color:var(--ok); border-color:rgba(61,220,132,.4); background:rgba(61,220,132,.08); }
+  .pill.warn { color:var(--warn); border-color:rgba(255,176,32,.4); background:rgba(255,176,32,.08); }
+  .pill.err { color:var(--err); border-color:rgba(255,92,92,.4); background:rgba(255,92,92,.08); }
+  pre { background:#0b0d11; border:1px solid var(--line); border-radius:8px; padding:12px; height:230px; overflow:auto; margin:0; font-size:12px; color:#b9c2d0; }
+  audio { width:100%; margin-top:10px; }
+  .lab { color:var(--dim); font-size:12px; margin-bottom:6px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>web1.0 · P2P 音频调试台</h1>
+  <div class="sub">两端各开一个页面、同一房间号即可通话。此页音频是「原声」，用来单独验证信令和媒体通路；变声在 App 内由 rb_voice 完成。</div>
+
+  <div class="card">
+    <div class="row">
+      <input id="room" value="rb-room-1" placeholder="房间号" />
+      <input id="uid" placeholder="用户标识" />
+      <button id="btnJoin">加入</button>
+      <button id="btnLeave" class="ghost" disabled>离开</button>
+      <button id="btnMute" class="ghost" disabled>静音</button>
+      <button id="btnClear" class="ghost">清日志</button>
+    </div>
+    <div class="status">
+      <span class="pill" id="s-ws">信令 未连接</span>
+      <span class="pill" id="s-pc">媒体 未建立</span>
+      <span class="pill" id="s-ice">ICE —</span>
+      <span class="pill" id="s-role">角色 —</span>
+    </div>
+    <audio id="remote" autoplay playsinline></audio>
+  </div>
+
+  <div class="card">
+    <div class="lab">运行日志</div>
+    <pre id="log"></pre>
+  </div>
+</div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const logBox = $('log');
+
+function log(msg, level) {
+  const t = new Date().toLocaleTimeString('zh-CN', { hour12: false });
+  logBox.textContent += `[${t}] ${msg}\n`;
+  logBox.scrollTop = logBox.scrollHeight;
+  if (level) console[level](msg);
+}
+function pill(id, text, cls) { const el = $(id); el.textContent = text; el.className = 'pill' + (cls ? ' ' + cls : ''); }
+
+let ws = null, pc = null, localStream = null, makingOffer = false, polite = false;
+
+const ICE = { iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] };
+
+function wsUrl() {
+  const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+  return `${proto}://${location.host}`;
+}
+
+function newPeer() {
+  pc = new RTCPeerConnection(ICE);
+
+  pc.onicecandidate = (e) => {
+    if (e.candidate) send({ action: 'candidate', candidate: e.candidate.toJSON() });
+  };
+  pc.onconnectionstatechange = () => {
+    const s = pc.connectionState;
+    pill('s-pc', '媒体 ' + s, s === 'connected' ? 'on' : (s === 'failed' ? 'err' : 'warn'));
+    log('连接状态: ' + s);
+  };
+  pc.oniceconnectionstatechange = () => {
+    const s = pc.iceConnectionState;
+    pill('s-ice', 'ICE ' + s, s === 'connected' || s === 'completed' ? 'on' : 'warn');
+  };
+  pc.ontrack = (e) => {
+    log('收到远端音轨');
+    const el = $('remote');
+    if (!el.srcObject) el.srcObject = new MediaStream();
+    el.srcObject.addTrack(e.track);
+    el.play().catch(() => log('浏览器拦截自动播放，点一下页面'));
+  };
+  return pc;
+}
+
+async function makeOffer() {
+  if (!localStream) return;
+  makingOffer = true;
+  await pc.setLocalDescription(await pc.createOffer());
+  send({ action: 'offer', sdp: pc.localDescription.sdp });
+  log('已发送 offer');
+  makingOffer = false;
+}
+
+function send(obj) {
+  if (ws && ws.readyState === 1) ws.send(JSON.stringify(obj));
+}
+
+async function join() {
+  const room = $('room').value.trim() || 'rb-room-1';
+  const uid = $('uid').value.trim() || ('web-' + Math.floor(Math.random() * 1000));
+
+  localStream = await navigator.mediaDevices.getUserMedia({
+    audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1, sampleRate: 48000 },
+    video: false,
+  });
+  log('麦克风已就绪');
+
+  newPeer();
+  localStream.getAudioTracks().forEach((t) => pc.addTrack(t, localStream));
+
+  ws = new WebSocket(wsUrl());
+  ws.onopen = () => {
+    pill('s-ws', '信令 已连接', 'on');
+    log('信令已连接');
+    send({ action: 'join', room, uid });
+  };
+  ws.onclose = () => pill('s-ws', '信令 已断开', 'err');
+  ws.onmessage = async (e) => {
+    const msg = JSON.parse(e.data);
+
+    if (msg.action === 'joined') {
+      log(`已入房 ${msg.room}，房内已有 ${msg.peers.length} 人`);
+      if (msg.peers.length === 0) pill('s-role', '角色 等待对端', 'warn');
+    } else if (msg.action === 'should-offer') {
+      polite = false;
+      pill('s-role', '角色 主叫', 'on');
+      await makeOffer();
+    } else if (msg.action === 'offer') {
+      polite = true;
+      pill('s-role', '角色 被叫', 'on');
+      log('收到 offer');
+      await pc.setRemoteDescription({ type: 'offer', sdp: msg.sdp });
+      await pc.setLocalDescription(await pc.createAnswer());
+      send({ action: 'answer', sdp: pc.localDescription.sdp });
+      log('已回复 answer');
+    } else if (msg.action === 'answer') {
+      log('收到 answer');
+      await pc.setRemoteDescription({ type: 'answer', sdp: msg.sdp });
+    } else if (msg.action === 'candidate') {
+      try { await pc.addIceCandidate(msg.candidate); } catch (err) { log('候选失败: ' + err.message, 'warn'); }
+    } else if (msg.action === 'peer-left' || msg.action === 'bye') {
+      log('对端离开');
+      pill('s-pc', '媒体 对端已离开', 'warn');
+    } else if (msg.action === 'peer-joined') {
+      log('对端加入: ' + msg.peerId);
+    }
+  };
+
+  $('btnJoin').disabled = true;
+  $('btnLeave').disabled = false;
+  $('btnMute').disabled = false;
+}
+
+function leave() {
+  if (ws && ws.readyState === 1) { send({ action: 'bye' }); ws.close(); }
+  if (pc) pc.close();
+  if (localStream) localStream.getTracks().forEach((t) => t.stop());
+  location.reload();
+}
+
+$('btnJoin').onclick = () => join().catch((e) => log('加入失败: ' + e.message, 'error'));
+$('btnLeave').onclick = leave;
+$('btnMute').onclick = () => {
+  if (!localStream) return;
+  const t = localStream.getAudioTracks()[0];
+  t.enabled = !t.enabled;
+  $('btnMute').textContent = t.enabled ? '静音' : '取消静音';
+  log('麦克风 ' + (t.enabled ? '开' : '关'));
+};
+$('btnClear').onclick = () => { logBox.textContent = ''; };
+</script>
+</body>
+</html>
