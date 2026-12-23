@@ -70,7 +70,22 @@ function pill(id, text, cls) { const el = $(id); el.textContent = text; el.class
 
 let ws = null, pc = null, localStream = null, makingOffer = false, polite = false;
 
-const ICE = { iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] };
+let ICE = { iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] };
+
+// 从服务端拉 ICE 配置（TURN 凭据由服务端下发，换服务器/加 TURN 不用改这里）
+async function loadIceConfig() {
+  try {
+    const r = await fetch('/ice?uid=' + encodeURIComponent($('uid').value.trim() || 'web'), { cache: 'no-store' });
+    if (!r.ok) return;
+    const j = await r.json();
+    if (j && Array.isArray(j.iceServers) && j.iceServers.length) {
+      ICE = { iceServers: j.iceServers, iceTransportPolicy: j.iceTransportPolicy || 'all' };
+      log(`ICE 配置已加载：STUN ${j.stunCount} 组 / TURN ${j.turnCount} 组 / 策略 ${j.iceTransportPolicy} / 凭据 ${j.turnAuth}`);
+    }
+  } catch (e) {
+    log('ICE 配置拉取失败，用内置 STUN：' + e.message, 'warn');
+  }
+}
 
 function wsUrl() {
   const proto = location.protocol === 'https:' ? 'wss' : 'ws';
@@ -118,6 +133,14 @@ function send(obj) {
 async function join() {
   const room = $('room').value.trim() || 'rb-room-1';
   const uid = $('uid').value.trim() || ('web-' + Math.floor(Math.random() * 1000));
+
+  // 外部注入优先（自动化测试用），否则从服务端取
+  if (window.__rbOverrides && window.__rbOverrides.iceServers) {
+    ICE = { iceServers: window.__rbOverrides.iceServers, iceTransportPolicy: window.__rbOverrides.iceTransportPolicy || 'all' };
+    log('ICE 配置来自注入：' + ICE.iceServers.length + ' 组 / 策略 ' + ICE.iceTransportPolicy);
+  } else {
+    await loadIceConfig();
+  }
 
   localStream = await navigator.mediaDevices.getUserMedia({
     audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1, sampleRate: 48000 },
@@ -188,6 +211,47 @@ $('btnMute').onclick = () => {
   log('麦克风 ' + (t.enabled ? '开' : '关'));
 };
 $('btnClear').onclick = () => { logBox.textContent = ''; };
+
+// 自动化观测钩子（e2e 测试用，不影响手动操作）
+window.__rb = {
+  getPc: () => pc,
+  getLocal: () => localStream,
+  getRemoteEl: () => $('remote'),
+  stats: async () => {
+    if (!pc) return null;
+    const out = { connectionState: pc.connectionState, iceState: pc.iceConnectionState, sender: {}, receiver: {}, pair: null };
+    const report = await pc.getStats();
+    report.forEach((r) => {
+      if (r.type === 'outbound-rtp' && r.kind === 'audio') {
+        out.sender = { bytesSent: r.bytesSent, packetsSent: r.packetsSent, codec: r.codecId };
+      }
+      if (r.type === 'inbound-rtp' && r.kind === 'audio') {
+        out.receiver = {
+          bytesReceived: r.bytesReceived,
+          packetsReceived: r.packetsReceived,
+          packetsLost: r.packetsLost,
+          jitter: r.jitter,
+          audioLevel: r.audioLevel,
+          totalAudioEnergy: r.totalAudioEnergy,
+        };
+      }
+      if (r.type === 'candidate-pair' && r.state === 'succeeded') {
+        out.pair = { local: r.localCandidateId, remote: r.remoteCandidateId, rtt: r.currentRoundTripTime };
+      }
+      if (r.type === 'local-candidate') {
+        if (!out.localCandidates) out.localCandidates = [];
+        out.localCandidates.push({ protocol: r.protocol, type: r.candidateType, address: r.address, port: r.port });
+      }
+      if (r.type === 'remote-candidate') {
+        if (!out.remoteCandidates) out.remoteCandidates = [];
+        out.remoteCandidates.push({ protocol: r.protocol, type: r.candidateType, address: r.address, port: r.port });
+      }
+    });
+    const el = $('remote');
+    out.remoteAudioTracks = el.srcObject ? el.srcObject.getAudioTracks().length : 0;
+    return out;
+  },
+};
 </script>
 </body>
 </html>

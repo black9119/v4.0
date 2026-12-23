@@ -1,0 +1,13 @@
+{
+  "name": "rb-sfu-tools",
+  "version": "1.0.0",
+  "private": true,
+  "description": "web1.0 本地验证工具（真实 Chrome 跑 WebRTC 媒体闭环）",
+  "scripts": {
+    "e2e": "node e2e-media-test.js"
+  },
+  "dependencies": {
+    "node-turn": "^0.0.6",
+    "puppeteer-core": "^23.11.1"
+  }
+}

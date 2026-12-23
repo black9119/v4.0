@@ -22,6 +22,19 @@ const CONFIG = {
   rtcMinPort: Number(process.env.RTC_MIN_PORT || 40000),
   rtcMaxPort: Number(process.env.RTC_MAX_PORT || 40200),
   httpPort: Number(process.env.PORT || 3443),
+  // ---- ICE 配置（下发给客户端，客户端不再写死） ----
+  // STUN：可多个，逗号分隔
+  stunUrls: (process.env.STUN_URLS || 'stun:stun.l.google.com:19302').split(',').map((s) => s.trim()).filter(Boolean),
+  // TURN：两种模式二选一
+  //   1) 静态凭据：TURN_URLS + TURN_USERNAME + TURN_PASSWORD
+  //   2) coturn REST 临时凭据：TURN_URLS + TURN_SECRET（+ TURN_TTL，默认 12 小时）
+  turnUrls: (process.env.TURN_URLS || '').split(',').map((s) => s.trim()).filter(Boolean),
+  turnUsername: process.env.TURN_USERNAME || '',
+  turnPassword: process.env.TURN_PASSWORD || '',
+  turnSecret: process.env.TURN_SECRET || '',
+  turnTtl: Number(process.env.TURN_TTL || 43200),
+  // 'all' 正常；'relay' 强制走 TURN（调试用，能确认中继真的通）
+  iceTransportPolicy: process.env.ICE_TRANSPORT_POLICY || 'all',
   mediaCodecs: [
     {
       kind: 'audio',
@@ -32,6 +45,36 @@ const CONFIG = {
     },
   ],
 };
+
+// ---------------- ICE 服务器下发 ----------------
+// 客户端启动时向 /ice 取配置，服务端改环境变量即可，App 不用重新发版。
+function buildIceServers(uid) {
+  const servers = [];
+  if (CONFIG.stunUrls.length) servers.push({ urls: CONFIG.stunUrls });
+
+  if (CONFIG.turnUrls.length) {
+    if (CONFIG.turnSecret) {
+      // coturn REST API 风格临时凭据：username="<expiry>:<uid>"，credential=base64(HMAC-SHA1(secret, username))
+      const expiry = Math.floor(Date.now() / 1000) + CONFIG.turnTtl;
+      const username = `${expiry}:${uid || 'rb'}`;
+      const credential = crypto.createHmac('sha1', CONFIG.turnSecret).update(username).digest('base64');
+      servers.push({ urls: CONFIG.turnUrls, username, credential });
+    } else if (CONFIG.turnUsername) {
+      servers.push({ urls: CONFIG.turnUrls, username: CONFIG.turnUsername, credential: CONFIG.turnPassword });
+    } else {
+      // 免认证 TURN（仅本机/内网验证用，公网部署请一律上凭据）
+      servers.push({ urls: CONFIG.turnUrls });
+    }
+  }
+  return servers;
+}
+
+function iceAuthMode() {
+  if (!CONFIG.turnUrls.length) return 'none';
+  if (CONFIG.turnSecret) return 'ephemeral';
+  if (CONFIG.turnUsername) return 'static';
+  return 'misconfigured';
+}
 
 // ---------------- STUN 探测公网映射（仅用于诊断，不可作为 announcedAddress） ----------------
 function stunProbe(localPort = 0, timeoutMs = 4000) {
@@ -180,6 +223,19 @@ async function start() {
       return res.end(body);
     }
 
+    if (url === '/ice') {
+      const q = new URLSearchParams((req.url.split('?')[1] || ''));
+      const body = JSON.stringify({
+        iceServers: buildIceServers(q.get('uid') || ''),
+        iceTransportPolicy: CONFIG.iceTransportPolicy,
+        stunCount: CONFIG.stunUrls.length,
+        turnCount: CONFIG.turnUrls.length,
+        turnAuth: iceAuthMode(),
+      }, null, 2);
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+      return res.end(body);
+    }
+
     const file = url === '/' ? '/index.html' : url;
     const full = path.join(__dirname, 'public', path.normalize(file).replace(/^(\.\.[/\\])+/, ''));
     fs.readFile(full, (err, data) => {
@@ -237,6 +293,11 @@ async function start() {
           case 'candidate':
             if (!msg.candidate) break;   // 空候选直接忽略（ICE 结束标记）
             relayToRoom(peer, { action: 'candidate', candidate: msg.candidate });
+            break;
+
+          // 授时：客户端用它做 NTP 式校时，跨设备量端到端延迟时对齐时钟
+          case 'time':
+            peer.send({ action: 'time', t1: msg.t1, key: msg.key, t: Date.now() });
             break;
 
           // 业务层自定义信号（挂断原因、静音状态同步等），和 SDP 无关，原样透传
