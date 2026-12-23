@@ -398,6 +398,18 @@ static int rb_perm_int(void) {
     }
     AVAudioSession *session = [AVAudioSession sharedInstance];
     NSError *spErr = nil;
+    // 修复免提卡顿：回铃音（audioplayers）会把共享会话设成 Playback，此时
+    // overrideOutputAudioPort 会返回 -50（paramErr），免提切不动、路由反复抖动，
+    // 通话就表现为卡顿/听不清。这里先幂等把 category 改成 PlayAndRecord/VoiceChat
+    // （只 setCategory、不 setActive——iOS 12 会话归 Zego 管，setActive 会拆 Zego 输出单元）。
+    if (![session.category isEqualToString:AVAudioSessionCategoryPlayAndRecord]) {
+      NSError *catErr = nil;
+      [session setCategory:AVAudioSessionCategoryPlayAndRecord
+                     mode:AVAudioSessionModeVoiceChat
+                  options:AVAudioSessionCategoryOptionAllowBluetooth
+                    error:&catErr];
+      if (catErr) rb_flog(@"免提前修正 category 失败: %@", catErr.localizedDescription);
+    }
     AVAudioSessionPortOverride ov = on ? AVAudioSessionPortOverrideSpeaker
                                        : AVAudioSessionPortOverrideNone;
     [session overrideOutputAudioPort:ov error:&spErr];
