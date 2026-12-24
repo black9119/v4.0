@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:ui' show FontFeature;
 
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
@@ -319,24 +318,22 @@ class _ACallScreenState extends State<ACallScreen> {
   Widget _buildCallUI() {
     return Column(
       children: <Widget>[
-        const SizedBox(height: 8),
-        Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 22),
+        const Padding(
+          padding: EdgeInsets.symmetric(horizontal: 22),
           child: Row(
-            children: const <Widget>[
+            children: <Widget>[
               Spacer(),
-              // 原生右上角：信息图标（i）
               Icon(CupertinoIcons.info_circle, color: Colors.white, size: 24),
             ],
           ),
         ),
-        const SizedBox(height: 24),
+        const SizedBox(height: 13),
         _buildNumberHeader(),
         const Spacer(),
         _buildActionGrid(),
-        const SizedBox(height: 34),
+        const SizedBox(height: 96),
         _hangUpBtn(),
-        const Spacer(),
+        const SizedBox(height: 80),
       ],
     );
   }
@@ -363,67 +360,49 @@ class _ACallScreenState extends State<ACallScreen> {
             ),
           ),
         ),
-        const SizedBox(height: 6),
-        Row(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: <Widget>[
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
-              decoration: BoxDecoration(
-                color: const Color(0x26FFFFFF),
-                borderRadius: BorderRadius.circular(3),
-              ),
-              child: Text(
-                Globals.currentPort,
-                style: const TextStyle(
-                  color: Colors.white,
-                  fontSize: 10,
-                  fontWeight: FontWeight.w500,
-                ),
-              ),
-            ),
-            const SizedBox(width: 8),
-            Text(
-              _timeText,
-              style: const TextStyle(
-                color: Colors.white,
-                fontSize: 18,
-                fontFeatures: <FontFeature>[FontFeature.tabularFigures()],
-              ),
-            ),
-          ],
+        const SizedBox(height: 4),
+        Text(
+          _timeText,
+          style: const TextStyle(
+            color: Colors.white,
+            fontSize: 18,
+            fontFeatures: <FontFeature>[FontFeature.tabularFigures()],
+          ),
         ),
       ],
     );
   }
 
   Widget _buildActionGrid() {
-    return Column(
-      children: <Widget>[
-        Row(
-          mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-          children: <Widget>[
-            _actionBtn(CupertinoIcons.mic_slash, '静音', _toggleMute, active: _muted),
-            _actionBtn(CupertinoIcons.circle_grid_3x3, '拨号键盘', () {
-              setState(() => _showKeypad = true);
-            }),
-            _actionBtn(CupertinoIcons.speaker_3, '免提', _toggleSpeaker,
-                active: Globals.speakerOn),
-          ],
-        ),
-        const SizedBox(height: 26),
-        Row(
-          mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-          children: <Widget>[
-            // 未接通时（正在呼叫...）添加通话/FaceTime 置灰不可用，接通后才可操作
-            _actionBtn(CupertinoIcons.person_badge_plus, '添加通话',
-                _connected ? _addCall : null),
-            _actionBtn(
-                CupertinoIcons.videocam, 'FaceTime', _connected ? _openFaceTime : null),
-            _actionBtn(CupertinoIcons.person_solid, '通讯录', _addCall),
-          ],
-        ),
-      ],
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 57),
+      child: Column(
+        children: <Widget>[
+          Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: <Widget>[
+              _actionBtn(CupertinoIcons.mic_slash, '静音', _toggleMute, active: _muted),
+              _actionBtn(CupertinoIcons.circle_grid_3x3, '拨号键盘', () {
+                setState(() => _showKeypad = true);
+              }),
+              _actionBtn(CupertinoIcons.speaker_3, '免提', _toggleSpeaker,
+                  active: Globals.speakerOn),
+            ],
+          ),
+          const SizedBox(height: 30),
+          Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: <Widget>[
+              // 未接通时（正在呼叫...）添加通话/FaceTime 置灰不可用，接通后才可操作
+              _actionBtn(CupertinoIcons.person_badge_plus, '添加通话',
+                  _connected ? _addCall : null),
+              _actionBtn(
+                  CupertinoIcons.videocam, 'FaceTime', _connected ? _openFaceTime : null),
+              _actionBtn(CupertinoIcons.person_solid, '通讯录', _addCall),
+            ],
+          ),
+        ],
+      ),
     );
   }
 
@@ -451,7 +430,7 @@ class _ACallScreenState extends State<ACallScreen> {
               size: 30,
             ),
           ),
-          const SizedBox(height: 8),
+          const SizedBox(height: 14),
           Text(
             label,
             style: TextStyle(
