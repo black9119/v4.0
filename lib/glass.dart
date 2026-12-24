@@ -62,34 +62,46 @@ class GlassPanel extends StatelessWidget {
 }
 
 /// 通话页背景（自适应系统深浅色：iOS 12 恒浅色→白，iOS 18 跟随系统）
+/// `colorful=true` 时用 iOS 去电原生彩色渐变（深蓝→灰紫→紫红），供 A 端对齐 iOS 12 截图。
 class CallBackground extends StatelessWidget {
   final Widget child;
+  final bool colorful;
 
-  const CallBackground({super.key, required this.child});
+  const CallBackground({super.key, required this.child, this.colorful = false});
 
   @override
   Widget build(BuildContext context) {
     final bool dark =
         MediaQuery.of(context).platformBrightness == Brightness.dark;
+    final List<Color> colors = colorful
+        ? const <Color>[
+            Color(0xFF1D3249), // 左上深蓝
+            Color(0xFF423E46), // 中间灰紫
+            Color(0xFF5A3050), // 右下紫红
+          ]
+        : (dark
+            ? const <Color>[
+                Color(0xFF3C3C41),
+                Color(0xFF2C2C30),
+                Color(0xFF1C1C1E),
+                Color(0xFF161618),
+              ]
+            : const <Color>[
+                Color(0xFFFFFFFF),
+                Color(0xFFFFFFFF),
+                Color(0xFFFFFFFF),
+                Color(0xFFF2F2F7),
+              ]);
+    final List<double> stops = colorful
+        ? const <double>[0.0, 0.5, 1.0]
+        : const <double>[0.0, 0.26, 0.62, 1.0];
     return DecoratedBox(
       decoration: BoxDecoration(
         gradient: LinearGradient(
-          begin: Alignment.topCenter,
-          end: Alignment.bottomCenter,
-          colors: dark
-              ? const <Color>[
-                  Color(0xFF3C3C41),
-                  Color(0xFF2C2C30),
-                  Color(0xFF1C1C1E),
-                  Color(0xFF161618),
-                ]
-              : const <Color>[
-                  Color(0xFFFFFFFF),
-                  Color(0xFFFFFFFF),
-                  Color(0xFFFFFFFF),
-                  Color(0xFFF2F2F7),
-                ],
-          stops: const <double>[0.0, 0.26, 0.62, 1.0],
+          begin: colorful ? Alignment.topLeft : Alignment.topCenter,
+          end: colorful ? Alignment.bottomRight : Alignment.bottomCenter,
+          colors: colors,
+          stops: stops,
         ),
       ),
       child: child,
