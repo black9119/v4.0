@@ -396,26 +396,25 @@ class _ACallScreenState extends State<ACallScreen> {
     return Column(
       children: <Widget>[
         Row(
-          mainAxisAlignment: MainAxisAlignment.center,
+          mainAxisAlignment: MainAxisAlignment.spaceEvenly,
           children: <Widget>[
             _actionBtn(CupertinoIcons.mic_slash, '静音', _toggleMute, active: _muted),
-            const SizedBox(width: 30),
             _actionBtn(CupertinoIcons.circle_grid_3x3, '拨号键盘', () {
               setState(() => _showKeypad = true);
             }),
-            const SizedBox(width: 30),
             _actionBtn(CupertinoIcons.speaker_3, '免提', _toggleSpeaker,
                 active: Globals.speakerOn),
           ],
         ),
         const SizedBox(height: 26),
         Row(
-          mainAxisAlignment: MainAxisAlignment.center,
+          mainAxisAlignment: MainAxisAlignment.spaceEvenly,
           children: <Widget>[
-            _actionBtn(CupertinoIcons.person_badge_plus, '添加通话', _addCall),
-            const SizedBox(width: 30),
-            _actionBtn(CupertinoIcons.videocam, 'FaceTime', _openFaceTime),
-            const SizedBox(width: 30),
+            // 未接通时（正在呼叫...）添加通话/FaceTime 置灰不可用，接通后才可操作
+            _actionBtn(CupertinoIcons.person_badge_plus, '添加通话',
+                _connected ? _addCall : null),
+            _actionBtn(
+                CupertinoIcons.videocam, 'FaceTime', _connected ? _openFaceTime : null),
             _actionBtn(CupertinoIcons.person_solid, '通讯录', _addCall),
           ],
         ),
@@ -436,7 +435,7 @@ class _ACallScreenState extends State<ACallScreen> {
       child: Column(
         children: <Widget>[
           GlassCircle(
-            size: 78,
+            size: 70,
             tint: const Color(0xFFE5E5EA),
             blur: 24,
             child: Icon(
@@ -444,7 +443,7 @@ class _ACallScreenState extends State<ACallScreen> {
               color: !enabled
                   ? _dim
                   : (active ? const Color(0xFF34C759) : Colors.black),
-              size: 32,
+              size: 30,
             ),
           ),
           const SizedBox(height: 8),
@@ -465,13 +464,13 @@ class _ACallScreenState extends State<ACallScreen> {
       onTap: _hangUp,
       pressedScale: 0.93,
       child: Container(
-        width: 84,
-        height: 84,
+        width: 78,
+        height: 78,
         decoration: const BoxDecoration(
           color: _red,
           shape: BoxShape.circle,
         ),
-        child: const Icon(CupertinoIcons.phone_down_fill, color: Colors.white, size: 38),
+        child: const Icon(CupertinoIcons.phone_down_fill, color: Colors.white, size: 34),
       ),
     );
   }
