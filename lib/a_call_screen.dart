@@ -65,12 +65,14 @@ class _ACallScreenState extends State<ACallScreen> {
     _attribution = await PhoneAttribution.lookup(widget.number);
     if (_ended) return;
     if (_hotline) {
-      // 10086 / 10010：本地立即播放客服语音，不依赖 B 端在线/接听；
-      // 同时把号码+归属地发给 B 做纯展示（B 收到后不响铃、无需接听）。
-      _connected = true;
-      _startTimer();
-      if (mounted) setState(() {});
+      // 10086 / 10010：本地播放客服语音，不依赖 B 端在线/接听；
+      // 先把号码+归属地发给 B 做纯展示（B 收到后不响铃、无需接听）。
+      // 3 秒后再播放语音，通话计时从语音真正开始播放那一刻起（前 3 秒显示「正在呼叫...」）。
       unawaited(_inviteHotline());
+      await Future<void>.delayed(const Duration(seconds: 3));
+      if (_ended) return;
+      _connected = true;
+      if (mounted) setState(() {}); // 3 秒后先显示 00:00，等语音开始播放再计时
       final bool ok = await AudioManager().playHotlineVoice(
         widget.number,
         onComplete: () {
@@ -78,10 +80,13 @@ class _ACallScreenState extends State<ACallScreen> {
           unawaited(_finish(playBusy: false, notifyPeer: true));
         },
       );
-      if (!ok && !_ended) {
+      if (_ended) return;
+      if (!ok) {
         debugPrint('[A] 特服语音资源不可用，按拨号失败收场');
         await _finish(playBusy: true, notifyPeer: true);
+        return;
       }
+      _startTimer(); // 语音已开始播放，从这一刻计时
       return;
     }
     try {
@@ -324,7 +329,9 @@ class _ACallScreenState extends State<ACallScreen> {
         _buildNumberHeader(),
         const Spacer(),
         _buildActionGrid(),
-        const SizedBox(height: 22),
+        const SizedBox(height: 34),
+        _hangUpBtn(),
+        const Spacer(),
       ],
     );
   }
@@ -332,6 +339,26 @@ class _ACallScreenState extends State<ACallScreen> {
   Widget _buildNumberHeader() {
     return Column(
       children: <Widget>[
+        // 原生 iOS：号码大号在上，状态（正在呼叫.../计时）在下方
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 24),
+          child: FittedBox(
+            fit: BoxFit.scaleDown,
+            child: Text(
+              widget.number,
+              maxLines: 1,
+              style: const TextStyle(
+                color: Colors.black,
+                fontFamily: AppFonts.displayFamily,
+                fontSize: 36,
+                fontWeight: FontWeight.w600,
+                letterSpacing: 1,
+                fontFeatures: <FontFeature>[FontFeature.tabularFigures()],
+              ),
+            ),
+          ),
+        ),
+        const SizedBox(height: 6),
         Row(
           mainAxisAlignment: MainAxisAlignment.center,
           children: <Widget>[
@@ -361,25 +388,6 @@ class _ACallScreenState extends State<ACallScreen> {
             ),
           ],
         ),
-        const SizedBox(height: 6),
-        Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 24),
-          child: FittedBox(
-            fit: BoxFit.scaleDown,
-            child: Text(
-              widget.number,
-              maxLines: 1,
-              style: const TextStyle(
-                color: Colors.black,
-                fontFamily: AppFonts.displayFamily,
-                fontSize: 36,
-                fontWeight: FontWeight.w600,
-                letterSpacing: 1,
-                fontFeatures: <FontFeature>[FontFeature.tabularFigures()],
-              ),
-            ),
-          ),
-        ),
       ],
     );
   }
@@ -390,25 +398,25 @@ class _ACallScreenState extends State<ACallScreen> {
         Row(
           mainAxisAlignment: MainAxisAlignment.center,
           children: <Widget>[
+            _actionBtn(CupertinoIcons.mic_slash, '静音', _toggleMute, active: _muted),
+            const SizedBox(width: 30),
+            _actionBtn(CupertinoIcons.circle_grid_3x3, '拨号键盘', () {
+              setState(() => _showKeypad = true);
+            }),
+            const SizedBox(width: 30),
             _actionBtn(CupertinoIcons.speaker_3, '免提', _toggleSpeaker,
                 active: Globals.speakerOn),
-            const SizedBox(width: 30),
-            _actionBtn(CupertinoIcons.videocam, 'FaceTime 通话', _openFaceTime),
-            const SizedBox(width: 30),
-            _actionBtn(CupertinoIcons.mic_slash, '静音', _toggleMute, active: _muted),
           ],
         ),
         const SizedBox(height: 26),
         Row(
           mainAxisAlignment: MainAxisAlignment.center,
           children: <Widget>[
-            _actionBtn(CupertinoIcons.person_badge_plus, '添加', _addCall),
+            _actionBtn(CupertinoIcons.person_badge_plus, '添加通话', _addCall),
             const SizedBox(width: 30),
-            _hangUpBtn(),
+            _actionBtn(CupertinoIcons.videocam, 'FaceTime', _openFaceTime),
             const SizedBox(width: 30),
-            _actionBtn(CupertinoIcons.circle_grid_3x3, '拨号键盘', () {
-              setState(() => _showKeypad = true);
-            }),
+            _actionBtn(CupertinoIcons.person_solid, '通讯录', _addCall),
           ],
         ),
       ],
@@ -456,20 +464,14 @@ class _ACallScreenState extends State<ACallScreen> {
     return Pressable(
       onTap: _hangUp,
       pressedScale: 0.93,
-      child: Column(
-        children: <Widget>[
-          Container(
-            width: 84,
-            height: 84,
-            decoration: const BoxDecoration(
-              color: _red,
-              shape: BoxShape.circle,
-            ),
-            child: const Icon(CupertinoIcons.phone_down_fill, color: Colors.white, size: 38),
-          ),
-          const SizedBox(height: 8),
-          const Text('结束', style: TextStyle(color: Colors.black, fontSize: 13)),
-        ],
+      child: Container(
+        width: 84,
+        height: 84,
+        decoration: const BoxDecoration(
+          color: _red,
+          shape: BoxShape.circle,
+        ),
+        child: const Icon(CupertinoIcons.phone_down_fill, color: Colors.white, size: 38),
       ),
     );
   }
