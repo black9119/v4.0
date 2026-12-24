@@ -56,6 +56,8 @@ class _BCallScreenState extends State<BCallScreen> {
 
   Future<void> _init() async {
     Globals.speakerOn = false; // v40：每次进来默认听筒
+    // B 端已去掉「免提」「耳返」按钮：免提只在 A 端操作；耳返常关避免外放啸叫。
+    Globals.sidetoneEnabled = false;
     _zego.onSignalReceived = _onSignal;
     await _zego.loginRoom('B_User');
     // 上次选过音色进页面就预热，接听那一刻直接是变声后的声音
@@ -298,6 +300,8 @@ class _BCallScreenState extends State<BCallScreen> {
           ),
         );
       }
+      // 变声未生效的红字提示依赖 _zego 状态，推流结束后立刻刷新一次面板
+      if (mounted) setState(() {});
       final String recordId = _recordId;
       if (recordId.isNotEmpty) {
         await Globals.updateCallRecord(recordId, answered: true);
@@ -561,23 +565,16 @@ class _BCallScreenState extends State<BCallScreen> {
     );
   }
 
-  /// v40：免提（扬声器外放）。和 A 端走同一套 Zego + 原生 AVAudioSession 路由。
-  Future<void> _toggleSpeaker() async {
-    final bool next = !Globals.speakerOn;
-    setState(() {});
-    await _zego.setSpeaker(next);
-    if (!mounted) return;
-    setState(() {});
-    _snack(next ? '免提已开（扬声器外放）' : '免提已关（听筒）');
-  }
-
-  /// 耳返：把自己的变声结果放出来听。开着外放会啸叫，提示戴耳机。
-  Future<void> _toggleSidetone() async {
-    final bool next = !Globals.sidetoneEnabled;
-    await ZegoService().setSidetone(next);
-    if (!mounted) return;
-    setState(() {});
-    _snack(next ? '耳返已开：现在能听到自己的变声（外放易啸叫，建议戴耳机）' : '耳返已关闭');
+  /// 变声未生效时的红字提示（仅通话中显示）。
+  /// 用户选了端侧音色（非原声），但这一通没跑上变声链路时给出原因，
+  /// 避免「对方说完全没变声」而这边毫不知情。
+  String? get _voiceWarnText {
+    if (_status != 'in_call') return null;
+    if (Globals.voiceModel.isEmpty) return null; // 原声：用户主动关闭变声
+    final String? reason = _zego.voiceFallbackReason;
+    if (reason != null && reason.isNotEmpty) return '变声未生效：$reason';
+    if (!_zego.isNativeCaptureOn) return '变声未生效：变声引擎没启动，本通是原声';
+    return null;
   }
 
   Future<void> _toggleDenoise() async {
@@ -927,6 +924,28 @@ class _BCallScreenState extends State<BCallScreen> {
                 textAlign: TextAlign.center,
                 style: TextStyle(color: Colors.white, fontSize: 15),
               ),
+              if (_voiceWarnText != null) ...<Widget>[
+                const SizedBox(height: 8),
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: <Widget>[
+                    const Icon(CupertinoIcons.exclamationmark_triangle_fill,
+                        color: _red, size: 14),
+                    const SizedBox(width: 4),
+                    Flexible(
+                      child: Text(
+                        _voiceWarnText!,
+                        textAlign: TextAlign.center,
+                        style: const TextStyle(
+                          color: _red,
+                          fontSize: 13,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ],
               const SizedBox(height: 10),
               _pickerRow(
                   label: '端侧音色',
@@ -946,10 +965,6 @@ class _BCallScreenState extends State<BCallScreen> {
                 mainAxisAlignment: MainAxisAlignment.center,
                 children: <Widget>[
                   _chipBox('降噪·$_denoiseText', Globals.denoiseOn, _toggleDenoise),
-                  const SizedBox(width: 8),
-                  _chipBox('免提', Globals.speakerOn, _toggleSpeaker),
-                  const SizedBox(width: 8),
-                  _chipBox('耳返', Globals.sidetoneEnabled, _toggleSidetone),
                 ],
               ),
               const SizedBox(height: 10),
