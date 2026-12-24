@@ -312,7 +312,10 @@ class ZegoService {
       await ZegoExpressEngine.instance.startPlayingStream(streamId);
       _startLevelMonitor();
       // 走听筒了，音量给满（听筒比扬声器轻 10dB 以上，80 会嫌小）
-      await ZegoExpressEngine.instance.setPlayVolume(streamId, 100);
+      // Zego 拉流音量范围 0~200（100 只是默认值，不是上限）：A 端反馈外放声音偏小，
+      // A 端给到 200（约 +6dB），B 端保持 100。
+      final int playVolume = _userId == 'A_User' ? 200 : 100;
+      await ZegoExpressEngine.instance.setPlayVolume(streamId, playVolume);
       debugPrint('[Zego] 开始拉流 $streamId');
       RbVoice.instance.logf('Zego 开始拉流 $streamId');
     } catch (e) {
