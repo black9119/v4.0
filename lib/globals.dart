@@ -226,34 +226,34 @@ class Globals {
     <String>['mv_liujialing', '刘嘉玲'],
   ];
 
-  /// 自动轮换序列：24 个音色按声纹向量余弦距离 + 性别交替排序，
-  /// 让相邻两个音色听感差异最大化（前半段男女交替，末段男声按音色类型错开）。
+  /// 自动轮换序列：24 个音色按声纹向量余弦距离贪心排序（不带性别加权），
+  /// 让相邻两个音色向量距离最大化（最小相邻余弦距离 0.81，差异都明显）。
   /// 顺序固定不变，供 B 端每次接听自动推进。
   static const List<String> meanvc2AutoSequence = <String>[
-    'mv_huge',            // 胡歌（男·演员）
-    'mv_liangjingru',     // 梁静茹（女·歌手）
-    'mv_sabeining',       // 撒贝宁（男·主持）
-    'mv_wangxinling',     // 王心凌（女·甜嗓）
-    'mv_yueyunpeng',      // 岳云鹏（男·相声）
-    'mv_zhangmanyu',      // 张曼玉（女·演员）
-    'mv_zhaobenshan',     // 赵本山（男·东北）
-    'mv_dongqing',        // 董卿（女·主持）
-    'mv_zhangyimou',      // 张艺谋（男·导演）
-    'mv_linzhiling',      // 林志玲（女·嗲）
-    'mv_gdg',             // 郭德纲（男·相声）
-    'mv_zhoutao',         // 周涛（女·主持）
-    'mv_guyue',           // 古月（男·特型）
-    'mv_zhaoliying',      // 赵丽颖（女·演员）
-    'mv_wangyin',         // 王垠（男·作家）
-    'mv_liujialing',      // 刘嘉玲（女·演员）
-    'mv_liangchaowei',    // 梁朝伟（男·演员）
-    'mv_haixia',          // 海霞（女·播音）
-    'mv_zhaozhongxiang',  // 赵忠祥（男·播音）
-    'mv_zhangzhaozhong',  // 张召忠（男·军旅）
-    'mv_zhangjiayi',      // 张嘉译（男·低音）
-    'mv_yuqian',          // 于谦（男·相声）
-    'mv_hejiong',         // 何炅（男·主持）
-    'mv_chenzhen',        // 陈震（男·车评）
+    'mv_hejiong',         // 何炅
+    'mv_zhangmanyu',      // 张曼玉
+    'mv_linzhiling',      // 林志玲
+    'mv_gdg',             // 郭德纲
+    'mv_zhoutao',         // 周涛
+    'mv_guyue',           // 古月
+    'mv_zhaoliying',      // 赵丽颖
+    'mv_wangyin',         // 王垠
+    'mv_wangxinling',     // 王心凌
+    'mv_yueyunpeng',      // 岳云鹏
+    'mv_yuqian',          // 于谦
+    'mv_huge',            // 胡歌
+    'mv_zhaobenshan',     // 赵本山
+    'mv_dongqing',        // 董卿
+    'mv_zhangyimou',      // 张艺谋
+    'mv_liangjingru',     // 梁静茹
+    'mv_sabeining',       // 撒贝宁
+    'mv_zhangjiayi',      // 张嘉译
+    'mv_liangchaowei',    // 梁朝伟
+    'mv_liujialing',      // 刘嘉玲
+    'mv_chenzhen',        // 陈震
+    'mv_zhangzhaozhong',  // 张召忠
+    'mv_zhaozhongxiang',  // 赵忠祥
+    'mv_haixia',          // 海霞
   ];
 
   /// 自动轮换开关：手动切回原声时关闭；切回序列音色时打开。
@@ -400,14 +400,14 @@ class Globals {
   }
 
   /// 手动切换音色后对齐轮换位置：
-  /// - 选的是序列音色：从该音色位置继续顺序（下一次接听仍是它，之后顺延）；
+  /// - 选的是序列音色：把轮换锚点设到该音色，下一次接听直接顺延到它的下一个；
   /// - 选的是原声（或非法 id）：关闭自动轮换，后续接听保持原声。
   static Future<void> syncAutoVoiceFromManual(String id) async {
     final prefs = await SharedPreferences.getInstance();
     final int pos = meanvc2AutoSequence.indexOf(id);
     if (pos >= 0) {
       autoVoiceEnabled = true;
-      autoVoiceIndex = pos;
+      autoVoiceIndex = (pos + 1) % meanvc2AutoSequence.length;
       await prefs.setBool(_kAutoVoiceEnabled, true);
       await prefs.setInt(_kAutoVoiceIndex, autoVoiceIndex);
     } else {

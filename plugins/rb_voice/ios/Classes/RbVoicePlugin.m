@@ -217,6 +217,9 @@ static int rb_perm_int(void) {
   BOOL _zNeedEngineReset;
   /// 本通是否已经记录过 MeanVC2 运行期失效并降级原声直通，避免刷日志。
   BOOL _zLoggedMv2Fallback;
+  /// 免提（扬声器）状态。会话看门狗纠正 category 时 setCategory 会隐式清掉
+  /// output override（iOS 行为），纠正后按此状态重新切回扬声器，避免免提失效。
+  BOOL _speakerOn;
 }
 
 + (void)registerWithRegistrar:(NSObject<FlutterPluginRegistrar> *)registrar {
@@ -413,6 +416,7 @@ static int rb_perm_int(void) {
     AVAudioSessionPortOverride ov = on ? AVAudioSessionPortOverrideSpeaker
                                        : AVAudioSessionPortOverrideNone;
     [session overrideOutputAudioPort:ov error:&spErr];
+    _speakerOn = on; // 记住免提状态，会话看门狗纠正 category 后据此恢复
     rb_flog(@"免提=%@ 路由=%@ %@", on ? @"开(扬声器)" : @"关(听筒)",
             [self routeDescription], spErr ? spErr.localizedDescription : @"");
     result(@(spErr == nil));
@@ -942,6 +946,13 @@ static int rb_perm_int(void) {
               session.category, session.mode, [self routeDescription], _sessionFixCount);
     }
     [self applySessionCategory:NO];
+    // setCategory 会隐式清掉 output override（iOS 行为），免提开着就重新切回扬声器，
+    // 否则用户点过免提后，看门狗一纠正 category 路由又掉回听筒。
+    if (_speakerOn) {
+      NSError *ovErr = nil;
+      [session overrideOutputAudioPort:AVAudioSessionPortOverrideSpeaker error:&ovErr];
+      if (ovErr) rb_flog(@"看门狗恢复免提失败: %@", ovErr.localizedDescription);
+    }
   } else if (_sessionFixCount > 0) {
     rb_flog(@"会话已恢复 PlayAndRecord（本轮纠正 %d 次）", _sessionFixCount);
     _sessionFixCount = 0;
