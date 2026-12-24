@@ -63,7 +63,7 @@ class _ACallScreenState extends State<ACallScreen> {
   static const double _btnCircle = 85; // 原图按钮圆 255px / 3
   static const double _hangUpCircle = 82.2; // 原图挂断圆 246.5px / 3
   static const double _btnLabelSize = 16; // 原图按钮文字字高 45px → 16pt
-  static const double _btnLabelGap = 3.6; // 圆底到文字框
+  static const double _btnLabelGap = 4.6; // 圆底到文字框
 
   final ZegoService _zego = ZegoService();
 
@@ -346,20 +346,11 @@ class _ACallScreenState extends State<ACallScreen> {
   Widget _buildCallUI() {
     return Column(
       children: <Widget>[
-        const Padding(
-          padding: EdgeInsets.symmetric(horizontal: 22),
-          child: Row(
-            children: <Widget>[
-              Spacer(),
-              Icon(CupertinoIcons.info_circle, color: Colors.white, size: 24),
-            ],
-          ),
-        ),
-        const SizedBox(height: 13),
+        const SizedBox(height: 34),
         _buildNumberHeader(),
         const Spacer(),
         _buildActionGrid(),
-        const SizedBox(height: 91),
+        const SizedBox(height: 90),
         _hangUpBtn(),
         const SizedBox(height: 78.4),
       ],
@@ -380,21 +371,22 @@ class _ACallScreenState extends State<ACallScreen> {
               style: const TextStyle(
                 color: Colors.white,
                 fontFamily: AppFonts.displayFamily,
+                fontFamilyFallback: AppFonts.fallback,
                 fontSize: 36,
-                fontWeight: FontWeight.w600,
-                letterSpacing: 1,
-                fontFeatures: <FontFeature>[FontFeature.tabularFigures()],
+                fontWeight: FontWeight.w400,
+                letterSpacing: 0.3,
               ),
             ),
           ),
         ),
-        const SizedBox(height: 4),
+        const SizedBox(height: 1),
         Text(
           _timeText,
           style: const TextStyle(
             color: Colors.white,
-            fontSize: 18,
-            fontFeatures: <FontFeature>[FontFeature.tabularFigures()],
+            fontFamily: AppFonts.displayFamily,
+            fontFamilyFallback: AppFonts.fallback,
+            fontSize: 20,
           ),
         ),
       ],
@@ -418,7 +410,7 @@ class _ACallScreenState extends State<ACallScreen> {
                   active: Globals.speakerOn, dx: -0.5, dy: -0.5),
             ],
           ),
-          const SizedBox(height: 20.5),
+          const SizedBox(height: 19.5),
           Row(
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: <Widget>[
@@ -435,7 +427,7 @@ class _ACallScreenState extends State<ACallScreen> {
                   'FaceTime',
                   _connected ? _openFaceTime : null,
                   dx: 0.2,
-                  dy: -0.5),
+                  dy: -0.5, letterSpacing: -0.35),
               _actionBtn(_bgR2C3, _icContacts, 39.67, 27.33, '通讯录', _addCall),
             ],
           ),
@@ -454,6 +446,7 @@ class _ACallScreenState extends State<ACallScreen> {
     bool active = false,
     double dx = 0,
     double dy = 0,
+    double letterSpacing = 0,
   }) {
     final bool enabled = onTap != null;
     return Pressable(
@@ -496,6 +489,7 @@ class _ACallScreenState extends State<ACallScreen> {
             style: TextStyle(
               color: enabled ? Colors.white : _dimText,
               fontSize: _btnLabelSize,
+              letterSpacing: letterSpacing,
             ),
           ),
         ],
