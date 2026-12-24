@@ -73,33 +73,59 @@ class CallBackground extends StatelessWidget {
   Widget build(BuildContext context) {
     final bool dark =
         MediaQuery.of(context).platformBrightness == Brightness.dark;
-    final List<Color> colors = colorful
+    if (colorful) {
+      // iOS 去电原生背景是「四角彩色渐变」：左上蓝、右上深红、左下红紫、右下青绿。
+      // 用两条对角渐变叠加近似：主渐变 左上蓝→中央紫红→右下青绿，副渐变 右上深红→左下红紫。
+      return DecoratedBox(
+        decoration: const BoxDecoration(
+          gradient: LinearGradient(
+            begin: Alignment.topLeft,
+            end: Alignment.bottomRight,
+            colors: <Color>[
+              Color(0xFF1F354B), // 左上深蓝
+              Color(0xFF7F354E), // 中央紫红
+              Color(0xFF591523), // 红
+              Color(0xFF1A4950), // 右下青绿
+            ],
+            stops: <double>[0.0, 0.42, 0.66, 1.0],
+          ),
+        ),
+        child: DecoratedBox(
+          decoration: BoxDecoration(
+            gradient: LinearGradient(
+              begin: Alignment.topRight,
+              end: Alignment.bottomLeft,
+              colors: <Color>[
+                Color(0x80321415), // 右上深红（半透明叠加）
+                Color(0x00000000), // 中央保持主渐变
+                Color(0x8059152E), // 左下红紫（半透明叠加）
+              ],
+              stops: <double>[0.0, 0.5, 1.0],
+            ),
+          ),
+          child: child,
+        ),
+      );
+    }
+    final List<Color> colors = dark
         ? const <Color>[
-            Color(0xFF1D3249), // 左上深蓝
-            Color(0xFF423E46), // 中间灰紫
-            Color(0xFF5A3050), // 右下紫红
+            Color(0xFF3C3C41),
+            Color(0xFF2C2C30),
+            Color(0xFF1C1C1E),
+            Color(0xFF161618),
           ]
-        : (dark
-            ? const <Color>[
-                Color(0xFF3C3C41),
-                Color(0xFF2C2C30),
-                Color(0xFF1C1C1E),
-                Color(0xFF161618),
-              ]
-            : const <Color>[
-                Color(0xFFFFFFFF),
-                Color(0xFFFFFFFF),
-                Color(0xFFFFFFFF),
-                Color(0xFFF2F2F7),
-              ]);
-    final List<double> stops = colorful
-        ? const <double>[0.0, 0.5, 1.0]
-        : const <double>[0.0, 0.26, 0.62, 1.0];
+        : const <Color>[
+            Color(0xFFFFFFFF),
+            Color(0xFFFFFFFF),
+            Color(0xFFFFFFFF),
+            Color(0xFFF2F2F7),
+          ];
+    final List<double> stops = const <double>[0.0, 0.26, 0.62, 1.0];
     return DecoratedBox(
       decoration: BoxDecoration(
         gradient: LinearGradient(
-          begin: colorful ? Alignment.topLeft : Alignment.topCenter,
-          end: colorful ? Alignment.bottomRight : Alignment.bottomCenter,
+          begin: Alignment.topCenter,
+          end: Alignment.bottomCenter,
           colors: colors,
           stops: stops,
         ),
