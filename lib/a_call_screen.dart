@@ -33,9 +33,37 @@ class ACallScreen extends StatefulWidget {
 }
 
 class _ACallScreenState extends State<ACallScreen> {
-  // 深色彩色渐变背景上的禁用灰（半透明白，叠加背景后呈灰）
-  static const Color _dim = Color(0x66FFFFFF);
   static const Color _red = Color(0xFFFF3B30);
+  // 禁用态（正在呼叫…时「添加通话 / FaceTime」）：按原图实测透明度，文字约 20% 白、图标约 5% 白
+  static const Color _dimText = Color(0x33FFFFFF);
+  static const Color _dimIcon = Color(0x0EFFFFFF);
+  // 激活态（静音 / 免提已开）
+  static const Color _activeGreen = Color(0xFF34C759);
+
+  // ===== A 端通话页图标：全部从 iOS 12 原生截图（1242×2208 @3x）逐像素抠出，形状/大小/位置 100% 一致 =====
+  // 按钮圆底图（255×255px → 85pt，已把原位置图标抹掉，直接叠在 call_bg.png 上）
+  static const String _bgR1C1 = 'assets/ui/icons/btnbg_r1c1.png';
+  static const String _bgR1C2 = 'assets/ui/icons/btnbg_r1c2.png';
+  static const String _bgR1C3 = 'assets/ui/icons/btnbg_r1c3.png';
+  static const String _bgR2C1 = 'assets/ui/icons/btnbg_r2c1.png';
+  static const String _bgR2C2 = 'assets/ui/icons/btnbg_r2c2.png';
+  static const String _bgR2C3 = 'assets/ui/icons/btnbg_r2c3.png';
+  // 未接听时置灰的两个圆（原图里这两个圆的底色也跟着变暗）
+  static const String _bgR2C1Dim = 'assets/ui/icons/btnbg_r2c1_dim.png';
+  static const String _bgR2C2Dim = 'assets/ui/icons/btnbg_r2c2_dim.png';
+  // 图标（透明底白色图形，逻辑尺寸 = 原图像素 / 3）
+  static const String _icMute = 'assets/ui/icons/ic_mute.png'; // 静音（实心麦克风+斜杠）
+  static const String _icKeypad = 'assets/ui/icons/ic_keypad.png'; // 拨号键盘（3×3 圆点）
+  static const String _icSpeaker = 'assets/ui/icons/ic_speaker.png'; // 免提（实心喇叭+三道弧）
+  static const String _icAdd = 'assets/ui/icons/ic_add.png'; // 添加通话（细十字）
+  static const String _icFacetime = 'assets/ui/icons/ic_facetime.png'; // FaceTime（带问号摄像机）
+  static const String _icContacts = 'assets/ui/icons/ic_contacts.png'; // 通讯录（双人剪影）
+  static const String _icHandset = 'assets/ui/icons/ic_handset.png'; // 挂断（实心听筒）
+
+  static const double _btnCircle = 85; // 原图按钮圆 255px / 3
+  static const double _hangUpCircle = 82.2; // 原图挂断圆 246.5px / 3
+  static const double _btnLabelSize = 16; // 原图按钮文字字高 45px → 16pt
+  static const double _btnLabelGap = 3.6; // 圆底到文字框
 
   final ZegoService _zego = ZegoService();
 
@@ -331,9 +359,9 @@ class _ACallScreenState extends State<ACallScreen> {
         _buildNumberHeader(),
         const Spacer(),
         _buildActionGrid(),
-        const SizedBox(height: 96),
+        const SizedBox(height: 91),
         _hangUpBtn(),
-        const SizedBox(height: 80),
+        const SizedBox(height: 78.4),
       ],
     );
   }
@@ -375,30 +403,40 @@ class _ACallScreenState extends State<ACallScreen> {
 
   Widget _buildActionGrid() {
     return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 57),
+      padding: const EdgeInsets.symmetric(horizontal: 50.5),
       child: Column(
         children: <Widget>[
           Row(
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: <Widget>[
-              _actionBtn(CupertinoIcons.mic_slash, '静音', _toggleMute, active: _muted),
-              _actionBtn(CupertinoIcons.circle_grid_3x3, '拨号键盘', () {
+              _actionBtn(_bgR1C1, _icMute, 22.33, 36.0, '静音', _toggleMute,
+                  active: _muted, dx: 1.0, dy: -0.2),
+              _actionBtn(_bgR1C2, _icKeypad, 30.67, 31.0, '拨号键盘', () {
                 setState(() => _showKeypad = true);
-              }),
-              _actionBtn(CupertinoIcons.speaker_3, '免提', _toggleSpeaker,
-                  active: Globals.speakerOn),
+              }, dx: 0.2, dy: -0.3),
+              _actionBtn(_bgR1C3, _icSpeaker, 38.67, 32.0, '免提', _toggleSpeaker,
+                  active: Globals.speakerOn, dx: -0.5, dy: -0.5),
             ],
           ),
-          const SizedBox(height: 30),
+          const SizedBox(height: 20.5),
           Row(
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: <Widget>[
               // 未接通时（正在呼叫...）添加通话/FaceTime 置灰不可用，接通后才可操作
-              _actionBtn(CupertinoIcons.person_badge_plus, '添加通话',
-                  _connected ? _addCall : null),
               _actionBtn(
-                  CupertinoIcons.videocam, 'FaceTime', _connected ? _openFaceTime : null),
-              _actionBtn(CupertinoIcons.person_solid, '通讯录', _addCall),
+                  _connected ? _bgR2C1 : _bgR2C1Dim, _icAdd, 26.67, 28.67, '添加通话',
+                  _connected ? _addCall : null,
+                  dx: 0.2, dy: -0.5),
+              _actionBtn(
+                  _connected ? _bgR2C2 : _bgR2C2Dim,
+                  _icFacetime,
+                  30.67,
+                  18.67,
+                  'FaceTime',
+                  _connected ? _openFaceTime : null,
+                  dx: 0.2,
+                  dy: -0.5),
+              _actionBtn(_bgR2C3, _icContacts, 39.67, 27.33, '通讯录', _addCall),
             ],
           ),
         ],
@@ -407,10 +445,15 @@ class _ACallScreenState extends State<ACallScreen> {
   }
 
   Widget _actionBtn(
-    IconData icon,
+    String bg,
+    String icon,
+    double iconW,
+    double iconH,
     String label,
     VoidCallback? onTap, {
     bool active = false,
+    double dx = 0,
+    double dy = 0,
   }) {
     final bool enabled = onTap != null;
     return Pressable(
@@ -418,24 +461,41 @@ class _ACallScreenState extends State<ACallScreen> {
       pressedScale: 0.93,
       child: Column(
         children: <Widget>[
-          GlassCircle(
-            size: 70,
-            tint: const Color(0x2EFFFFFF),
-            blur: 24,
-            child: Icon(
-              icon,
-              color: !enabled
-                  ? _dim
-                  : (active ? const Color(0xFF34C759) : Colors.white),
-              size: 30,
+          SizedBox(
+            width: _btnCircle,
+            height: _btnCircle,
+            child: Stack(
+              alignment: Alignment.center,
+              children: <Widget>[
+                Positioned.fill(
+                  child: Image.asset(
+                    bg,
+                    fit: BoxFit.fill,
+                    filterQuality: FilterQuality.high,
+                  ),
+                ),
+                Transform.translate(
+                  offset: Offset(dx, dy),
+                  child: Image.asset(
+                    icon,
+                    width: iconW,
+                    height: iconH,
+                    color: !enabled
+                        ? _dimIcon
+                        : (active ? _activeGreen : Colors.white),
+                    colorBlendMode: BlendMode.srcIn,
+                    filterQuality: FilterQuality.high,
+                  ),
+                ),
+              ],
             ),
           ),
-          const SizedBox(height: 14),
+          const SizedBox(height: _btnLabelGap),
           Text(
             label,
             style: TextStyle(
-              color: enabled ? Colors.white : _dim,
-              fontSize: 13,
+              color: enabled ? Colors.white : _dimText,
+              fontSize: _btnLabelSize,
             ),
           ),
         ],
@@ -448,13 +508,22 @@ class _ACallScreenState extends State<ACallScreen> {
       onTap: _hangUp,
       pressedScale: 0.93,
       child: Container(
-        width: 78,
-        height: 78,
+        width: _hangUpCircle,
+        height: _hangUpCircle,
+        alignment: Alignment.center,
         decoration: const BoxDecoration(
           color: _red,
           shape: BoxShape.circle,
         ),
-        child: const Icon(CupertinoIcons.phone_down_fill, color: Colors.white, size: 34),
+        child: Transform.translate(
+          offset: const Offset(0, -1.8),
+          child: Image.asset(
+            _icHandset,
+            width: 40,
+            height: 14,
+            filterQuality: FilterQuality.high,
+          ),
+        ),
       ),
     );
   }
@@ -496,13 +565,22 @@ class _ACallScreenState extends State<ACallScreen> {
                 onTap: _hangUp,
                 pressedScale: 0.93,
                 child: Container(
-                  width: 80,
-                  height: 80,
+                  width: _hangUpCircle,
+                  height: _hangUpCircle,
+                  alignment: Alignment.center,
                   decoration: const BoxDecoration(
                     color: _red,
                     shape: BoxShape.circle,
                   ),
-                  child: const Icon(CupertinoIcons.phone_down_fill, color: Colors.white, size: 36),
+                  child: Transform.translate(
+                    offset: const Offset(0, -1.8),
+                    child: Image.asset(
+                      _icHandset,
+                      width: 40 * 1.06,
+                      height: 14 * 1.06,
+                      filterQuality: FilterQuality.high,
+                    ),
+                  ),
                 ),
               ),
               Positioned(
