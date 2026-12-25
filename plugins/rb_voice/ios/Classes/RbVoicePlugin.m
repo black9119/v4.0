@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <math.h>
 #include <unistd.h>
+#include <pthread.h>
 
 // v20：变声不再自建 AVAudioEngine，改成挂到 Zego 自己的采集处理回调上。
 // 这里刻意不 import Zego 头文件、也不加 pod 依赖：
@@ -51,6 +52,11 @@ static NSString *rb_log_file_path(void) {
   return path;
 }
 
+// v4.0.44：日志落盘原来每行都 fopen/fclose + 新建 NSDateFormatter。
+// 这两件事都落在 Zego 的采集线程上（首帧、断流、每 3 秒健康行），
+// 一次 fopen 就是几毫秒到几十毫秒的 I/O —— 直接表现为推理被拖慢、开始丢帧。
+// 改成：格式化器缓存、文件句柄常开、写保护用一把静态锁（仍然同步写，
+// 闪退前最后几行不会丢）。
 static void rb_flog(NSString *fmt, ...) {
   va_list args;
   va_start(args, fmt);
@@ -59,18 +65,28 @@ static void rb_flog(NSString *fmt, ...) {
 
   NSLog(@"[RbLog] %@", msg);
 
-  NSString *path = rb_log_file_path();
-  if (path.length == 0) return;
-  NSDateFormatter *df = [[NSDateFormatter alloc] init];
-  df.dateFormat = @"HH:mm:ss.SSS";
+  static NSDateFormatter *df = nil;
+  static dispatch_once_t onceDf;
+  dispatch_once(&onceDf, ^{
+    df = [[NSDateFormatter alloc] init];
+    df.dateFormat = @"HH:mm:ss.SSS";
+  });
   NSString *line = [NSString stringWithFormat:@"%@ %@\n",
                                               [df stringFromDate:[NSDate date]], msg];
   NSData *data = [line dataUsingEncoding:NSUTF8StringEncoding];
-  FILE *f = fopen(path.fileSystemRepresentation, "a");
-  if (f) {
-    fwrite(data.bytes, 1, data.length, f);
-    fclose(f);
+  if (data.length == 0) return;
+  static FILE *fp = NULL;
+  static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+  pthread_mutex_lock(&mu);
+  if (!fp) {
+    NSString *path = rb_log_file_path();
+    if (path.length > 0) fp = fopen(path.fileSystemRepresentation, "a");
   }
+  if (fp) {
+    fwrite(data.bytes, 1, data.length, fp);
+    fflush(fp);
+  }
+  pthread_mutex_unlock(&mu);
 }
 
 static void rb_uncaught_handler(NSException *e) {
@@ -215,6 +231,7 @@ static int rb_perm_int(void) {
   BOOL _zNeedSegmentReset; // 已到位置表上限，等推理线程在 _engLock 内收段
   double _zLastSegLogAt;   // 上次打收段/跳推理日志的时刻
   int _mv2HealCount;       // 推理失败后就地重置引擎的次数（>3 才放弃本通）
+  BOOL _zSkipActive;       // 正处在"静音跳过推理"状态（用于进入时打一次淡入）
 
   // v4.0.40/5.0.2：长通话遥测（每 3 秒一行，排查"越打越差"是热降频还是积压）
   double _teleLastAt;    // 上次遥测日志时刻
@@ -688,7 +705,12 @@ static int rb_perm_int(void) {
       if (dir.length > 0) {
         NSString *oldVoice = _voice.length ? _voice : @"原声";
         CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
+        // v4.0.44：set_speaker 会清 KV cache，必须和推理线程串行（头文件要求）。
+        // 原来只持 @synchronized(self)，推理线程只持 _engLock，两者不互斥——
+        // 理论上会在重建 KV 的同时被 process 读到半张表。
+        [_engLock lock];
         int rc = rb_meanvc2_set_speaker(_mv2, dir.UTF8String, v.UTF8String);
+        [_engLock unlock];
         if (rc == 1) {
           _voice = [v copy];
           _mv2Primed = NO;
@@ -1181,6 +1203,7 @@ static id rb_zego_process_config(int sampleRate, int channel) {
   _zNeedSegmentReset = NO;
   _zLastSegLogAt = 0;
   _mv2HealCount = 0;
+  _zSkipActive = NO;
   _teleLastAt = 0;
   _teleCallStart = CFAbsoluteTimeGetCurrent();
   _teleMsSum = 0;
@@ -2086,12 +2109,19 @@ static id rb_zego_process_config(int sampleRate, int channel) {
     if (_zInRmsSm <= 0.0016 && _zGateSm < 0.02) {
       if (_zSilentRun < 1000000) _zSilentRun++;
       if (_zSilentRun >= 15) { // 连续 300ms 才算真静音，避免吞掉句首
-        float tmp[1024];
+        // v4.0.44：静音期不再把原始底噪直通出去（原来是把 proc 原样推进延迟线，
+        // 空调/风扇这种 -57dBFS 的稳态噪声会漏给对方），改成送 0：
+        // 这时的门本来就已经压到 0，模型路径输出也是 0，行为一致且更干净。
+        // 进入跳过的第一块打一次 _zWasUnderrun，让延迟线做 6ms 淡入，不硬切。
+        if (!_zSkipActive) {
+          _zSkipActive = YES;
+          _zWasUnderrun = YES;
+        }
+        static const float kSilence[1024] = {0};
         for (int off = 0; off < frames; off += 1024) {
           int m = frames - off;
           if (m > 1024) m = 1024;
-          for (int i = 0; i < m; i++) tmp[i] = proc[off + i];
-          [self pushInlinePassthrough:tmp count:m];
+          [self pushInlinePassthrough:kSilence count:m];
         }
         _zSkipSilentChunks++;
         if (_zSkipSilentChunks % 500 == 0) {
@@ -2102,6 +2132,7 @@ static id rb_zego_process_config(int sampleRate, int channel) {
       }
     } else {
       _zSilentRun = 0;
+      _zSkipActive = NO;
     }
     [self enqueueFloats:mvIn count:frames];
     return;
@@ -2312,7 +2343,10 @@ static id rb_zego_process_config(int sampleRate, int channel) {
       BOOL healed = NO;
       if (mv2 && _mv2HealCount < 3) {
         [_engLock lock];
-        rb_meanvc2_reset(mv2); // 清 failed + 流状态 + transport，ONNX 会话保留
+        // 首次/二次：轻量恢复（只清流状态，保住 transport 里已合成的音频）；
+        // 第三次还不行才全量 reset（连 48k 输出环一起清，宁可断一下也别卡死）。
+        if (_mv2HealCount < 2) rb_meanvc2_recover(mv2);
+        else rb_meanvc2_reset(mv2);
         healed = rb_meanvc2_is_ready(mv2);
         [_engLock unlock];
         if (healed) _mv2HealCount++;
@@ -2369,10 +2403,17 @@ static id rb_zego_process_config(int sampleRate, int channel) {
         @synchronized(self) {
           ringMs = (int)(_zCount / 48);
         }
+        // 位余要在 _engLock 内读，推理线程正在推进 nContent
+        int posLeft = -1;
+        if (_mv2) {
+          [_engLock lock];
+          posLeft = rb_meanvc2_pos_left(_mv2);
+          [_engLock unlock];
+        }
         rb_flog(@"长通话遥测 热=%@ RTF=%.2f 单块=%.0fms 积压=%d 丢弃=%d 溢丢=%d 延迟=%.0fms(基准%.0fms) 环余量=%dms 断流=%d 段重置=%d 静跳=%d 位余=%d 已通话=%.1f分钟",
                 th, rtfT, avgT, _pendN, _pendDropped, _zOverflowDrops, _zDelay / 48.0, baseD / 48.0,
                 ringMs, _zUnderrunEvents, _zSegmentResets, _zSkipSilentChunks,
-                _mv2 ? rb_meanvc2_pos_left(_mv2) : -1, (nowT - _teleCallStart) / 60.0);
+                posLeft, (nowT - _teleCallStart) / 60.0);
         _teleMsSum = 0.0;
         _teleBlocks = 0;
       }

@@ -55,6 +55,11 @@ void rb_meanvc2_reset_ring(rb_meanvc2 *ctx);
 /// 清空流式状态（不销毁 ONNX 会话），换通话时调用。
 void rb_meanvc2_reset(rb_meanvc2 *ctx);
 
+/// 轻量恢复：只清流式状态与失败标记，**不动 transport（48k 输出环/重采样）**。
+/// 推理偶发失败后先用它续命——全量 reset 会把已合成但还没被取走的音频一起丢掉，
+/// 表现就是自愈瞬间一声断掉。必须与 process 互斥。
+void rb_meanvc2_recover(rb_meanvc2 *ctx);
+
 /// content 位置表还能跑多少次（每次 160ms）。到 0 之前必须 segment_reset，
 /// 否则 Slice 越过表尾，/Add_10 形状错、content.Run 失败、整通退原声。
 int rb_meanvc2_pos_left(rb_meanvc2 *ctx);

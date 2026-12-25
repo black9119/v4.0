@@ -1210,6 +1210,15 @@ void rb_meanvc2_reset(rb_meanvc2 *ctx) {
   ctx->lastErr[0] = 0;
 }
 
+void rb_meanvc2_recover(rb_meanvc2 *ctx) {
+  if (!ctx) return;
+  // 只清模型内部流状态，保留 transport：推理偶发失败时，已经合成但还没被
+  // 延迟线取走的那点音频不该跟着一起丢（全量 reset 会丢，听感是自愈处一断）。
+  resetStream(ctx);
+  ctx->failed = 0;
+  ctx->lastErr[0] = 0;
+}
+
 void rb_meanvc2_destroy(rb_meanvc2 *ctx) {
   if (!ctx) return;
   if (ctx->ort) {
