@@ -1,11 +1,9 @@
 import 'dart:async';
 import 'dart:math' as math;
-import 'dart:ui' show FontFeature;
 
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
 import 'package:rb_voice/rb_voice.dart';
-import 'package:zego_express_engine/zego_express_engine.dart';
 
 import 'app_fonts.dart';
 import 'audio_manager.dart';
@@ -25,7 +23,6 @@ class BCallScreen extends StatefulWidget {
 }
 
 class _BCallScreenState extends State<BCallScreen> {
-  static const Color _panel = Color(0xFF2C2C2E);
   static const Color _chip = Color(0xFF3A3A3C);
   static const Color _chipActive = Color(0xFF46415C);
   static const Color _grey = Color(0xFF8E8E93);

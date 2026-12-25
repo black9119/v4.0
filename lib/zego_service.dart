@@ -1,5 +1,4 @@
 import 'dart:convert';
-import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart';
 import 'package:rb_voice/rb_voice.dart';
@@ -150,7 +149,7 @@ class ZegoService {
       await engine.setAudioConfig(
         ZegoAudioConfig.preset(ZegoAudioConfigPreset.HighQuality),
       );
-      debugPrint('[Zego] 音频参数已调优（通话模式 + 3A + 128kbps）');
+      debugPrint('[Zego] 音频参数已调优（通话模式 + 系统AEC + ANS + 128kbps）');
     } catch (e) {
       debugPrint('[Zego] 音频参数设置失败: $e');
     }
@@ -397,36 +396,10 @@ class ZegoService {
         RbVoice.instance.logf(
             'Zego: 通话路由=${Globals.speakerOn ? "免提(扬声器)" : "听筒"}（按界面按钮状态）');
       }
-      // 耳机（蓝牙/有线）场景回声本来就很小，AEC 再用 Aggressive 会连自己的字一起咬掉，
-      // 变声后听起来"缺字、发虚"；免提/手机贴脸才需要 Aggressive。
-      try {
-        final Map<String, dynamic> info = await RbVoice.instance.audioInfo();
-        final String r = (info['route'] ?? '').toString().toLowerCase();
-        final bool headset = bt ||
-            r.contains('headset') ||
-            r.contains('headphone') ||
-            r.contains('lineout');
-        await ZegoExpressEngine.instance
-            .setAECMode(headset ? ZegoAECMode.Soft : ZegoAECMode.Aggressive);
-        RbVoice.instance.logf(
-            '回声消除=${headset ? "Soft(耳机)" : "Aggressive(手机/免提)"} 路由=$r');
-      } catch (_) {}
-      // 路由可能晚一两秒才定下来（蓝牙还在握手），补一次复核
-      Future<void>.delayed(const Duration(milliseconds: 2000), () async {
-        try {
-          final Map<String, dynamic> info2 =
-              await RbVoice.instance.audioInfo();
-          final String r2 = (info2['route'] ?? '').toString().toLowerCase();
-          final bool hs = r2.contains('bluetooth') ||
-              r2.contains('headset') ||
-              r2.contains('headphone') ||
-              r2.contains('lineout');
-          await ZegoExpressEngine.instance
-              .setAECMode(hs ? ZegoAECMode.Soft : ZegoAECMode.Aggressive);
-          RbVoice.instance.logf(
-              '回声消除复核=${hs ? "Soft(耳机)" : "Aggressive(手机/免提)"} 路由=$r2');
-        } catch (_) {}
-      });
+      // 4.0.39：软件 AEC 已整体关闭（enableAEC 不再调用），这里原来按路由设
+      // setAECMode(Soft/Aggressive) 的两段调用一并删除——enableAEC 没开时它不生效，
+      // 留着只会让人误以为还在走 Zego 软件回声消除。回声只交给系统 AEC（Communication）。
+      RbVoice.instance.logf('Zego: 软件 AEC/AGC 已关闭，回声消除交给系统（Communication 模式）');
       await ZegoExpressEngine.instance
           .setAudioDeviceMode(ZegoAudioDeviceMode.Communication);
       RbVoice.instance.logf('Zego: 已设 Communication 模式');
