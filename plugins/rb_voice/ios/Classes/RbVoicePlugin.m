@@ -23,7 +23,7 @@
 
 #define RB_FRAME_OUT 960 // 20ms @48k，Zego 自定义采集的标准帧长
 #define RB_WORK_CHUNK 960
-/// MeanVC2 流式引擎自带约 230ms 算法缓冲，延迟线只再垫 60ms 抹平推理抖动。
+/// MeanVC2 流式引擎自带约 230ms 算法缓冲，延迟线只再垫 60ms 抹平推理抖动（见 RB_MEANVC2_BASE_DELAY）。
 #define RB_MEANVC2_MAX_DELAY 11520
 /// v4.0.26：预缓冲基准从 40ms 提到 60ms，多垫 20ms 吸收 A12 纯 CPU 推理抖动，
 /// 减少偶发断流导致的咔咔声（端到端延迟 +20ms）。
@@ -1094,8 +1094,11 @@ static id rb_zego_process_config(int sampleRate, int channel) {
 /// 才不断流"的证据，90ms 是拍脑袋给的；现在断流会自适应 +20ms 一档往上加，
 /// 所以基准给低一档更合适——垫子不够它自己会长，垫多了没人替它收。
 - (void)applyInlineDelayForRate:(int)sr bluetooth:(BOOL)bt {
-  int delay = RB_MEANVC2_BASE_DELAY; // 40ms @48k；蓝牙同样靠自适应按需加长
+  int delay = RB_MEANVC2_BASE_DELAY; // 60ms @48k；蓝牙同样靠自适应按需加长
   _zDelayBase = delay;
+  @synchronized(self) {
+    _zTrimPending = 0; // 换格式/路由时环形缓冲整体清空，未执行的回落一并作废
+  }
   if (_zDelay != delay) {
     rb_flog(@"inline：延迟线 %d → %d 样本（%.0fms → %.0fms，蓝牙=%d）",
             _zDelay, delay, _zDelay / 48.0, delay / 48.0, bt ? 1 : 0);
@@ -1355,8 +1358,10 @@ static id rb_zego_process_config(int sampleRate, int channel) {
       _zUnderrunSeen = _zUnderrunEvents;
       _zLastUnderrunAt = now;
       if (_zDelay < RB_MEANVC2_MAX_DELAY) {
-        _zDelay += 960;
-        _zTrimPending = 0; // 又要垫宽，作废还没执行的回落
+        @synchronized(self) {
+          _zDelay += 960;
+          _zTrimPending = 0; // 又要垫宽，作废还没执行的回落
+        }
         rb_flog(@"inline：检测到断流(第%d次)，延迟线放宽到 %.0fms", _zUnderrunEvents,
                 _zDelay / 48.0);
       }
@@ -1371,17 +1376,19 @@ static id rb_zego_process_config(int sampleRate, int channel) {
       // v4.0.40/5.0.2：原来只改 _zDelay 变量，出声后取数逻辑只要"环里够 n 个"就拿，
       // 已垫高的 buffer 不会被排空，实际延迟并不会降。这里同时登记要真实丢掉的样本数，
       // 由 popInlineOutput 在安全时从环头丢弃并做淡入，延迟才真的回到 60ms。
-      {
+      int pendingAfter = 0;
+      @synchronized(self) {
         int minDelay = (_zDelayBase > 0 ? _zDelayBase : RB_MEANVC2_BASE_DELAY);
         int newDelay = _zDelay - 960;
         if (newDelay < minDelay) newDelay = minDelay;
         int diff = _zDelay - newDelay;
         _zDelay = newDelay;
         if (diff > 0) _zTrimPending += diff;
+        pendingAfter = _zTrimPending;
       }
       _zLastUnderrunAt = now;
       rb_flog(@"inline：15 秒无断流，延迟线收回到 %.0fms（待丢弃 %d 样本）",
-              _zDelay / 48.0, _zTrimPending);
+              _zDelay / 48.0, pendingAfter);
     }
   }
 
@@ -1566,14 +1573,17 @@ static id rb_zego_process_config(int sampleRate, int channel) {
     // 推理稍有停顿就连着报断流，延迟线 80ms 一跳，80ms 内被顶到 240ms。
     int need = _zPrimed ? n : (_zDelay + n);
     if (_zRing && _zCount >= need) {
-      // 延迟线回落：从环头真实丢掉延迟线收掉的样本，再用淡入接上（_zWasUnderrun 分支）
-      if (_zTrimPending > 0 && _zCount >= _zTrimPending + n) {
-        int drop = _zTrimPending;
-        if (drop > _zCap) drop = _zCap;
-        _zRead = (_zRead + drop) % _zCap;
-        _zCount -= drop;
-        _zTrimPending = 0;
-        _zWasUnderrun = YES;
+      // 延迟线回落：从环头真实丢掉延迟线收掉的样本，再用淡入接上（_zWasUnderrun 分支）。
+      // 每次只丢一档 20ms（不要一口气丢多档，接缝跳变太大）；并且丢完后必须仍剩
+      // 「新延迟线 + 一帧」的余量，否则就把刚垫好的缓冲抽干，下一秒又断流再涨回去，来回抖。
+      if (_zTrimPending > 0) {
+        int drop = _zTrimPending > 960 ? 960 : _zTrimPending;
+        if (_zCount >= drop + _zDelay + n) {
+          _zRead = (_zRead + drop) % _zCap;
+          _zCount -= drop;
+          _zTrimPending -= drop;
+          _zWasUnderrun = YES;
+        }
       }
       int r = _zRead;
       for (int i = 0; i < n; i++) {
@@ -2235,9 +2245,13 @@ static id rb_zego_process_config(int sampleRate, int channel) {
           default: break;
         }
         int baseD = (_zDelayBase > 0 ? _zDelayBase : RB_MEANVC2_BASE_DELAY);
-        rb_flog(@"长通话遥测 热=%@ RTF=%.2f 单块=%.0fms 积压=%d 丢弃=%d 延迟=%.0fms(基准%.0fms) 断流=%d 已通话=%.1f分钟",
+        int ringMs = 0;
+        @synchronized(self) {
+          ringMs = (int)(_zCount / 48);
+        }
+        rb_flog(@"长通话遥测 热=%@ RTF=%.2f 单块=%.0fms 积压=%d 丢弃=%d 延迟=%.0fms(基准%.0fms) 环余量=%dms 断流=%d 已通话=%.1f分钟",
                 th, rtfT, avgT, _pendN, _pendDropped, _zDelay / 48.0, baseD / 48.0,
-                _zUnderrunEvents, (nowT - _teleCallStart) / 60.0);
+                ringMs, _zUnderrunEvents, (nowT - _teleCallStart) / 60.0);
         _teleMsSum = 0.0;
         _teleBlocks = 0;
       }
