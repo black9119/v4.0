@@ -205,6 +205,7 @@ static int rb_perm_int(void) {
   int _zUnderrunSeen;    // 上一次已处理到的断流次数（原来是 static，会跨通话串味）
   int _zDelayBase;       // 本路由下的目标延迟（自适应加长前的基准），降回来用
   int _zTrimPending;     // 延迟线回落后待从环形缓冲头部真实丢掉的样本数（否则只是改了变量，实际延迟不降）
+  int _zOverflowDrops;   // 推理恢复后输出快于实时，环形缓冲积压超过延迟线目标而被丢掉的样本数（诊断）
   double _zLastUnderrunAt; // 最近一次真断流的时刻（秒），15 秒无断流就回落
   // v4.0.40/5.0.2：长通话遥测（每 3 秒一行，排查"越打越差"是热降频还是积压）
   double _teleLastAt;    // 上次遥测日志时刻
@@ -1163,6 +1164,7 @@ static id rb_zego_process_config(int sampleRate, int channel) {
   _zDelayBase = RB_MEANVC2_BASE_DELAY;
   _zLastUnderrunAt = 0;
   _zTrimPending = 0;
+  _zOverflowDrops = 0;
   _teleLastAt = 0;
   _teleCallStart = CFAbsoluteTimeGetCurrent();
   _teleMsSum = 0;
@@ -1582,6 +1584,20 @@ static id rb_zego_process_config(int sampleRate, int channel) {
           _zRead = (_zRead + drop) % _zCap;
           _zCount -= drop;
           _zTrimPending -= drop;
+          _zWasUnderrun = YES;
+        }
+      }
+      // 过载恢复后的积压排空：推理变慢时 _pend 会攒到上限，恢复后工作线程以快于实时的
+      // 速度往外吐，环里积压会一路顶到 1 秒并永远留在那儿（延迟只增不减、越打越慢）。
+      // 说出声后若环里比「延迟线 + 一帧」还多出至少一帧，就从头部丢一帧并淡入接上，
+      // 让实际缓冲回到延迟线目标（与回落用同一套淡入，不会咔哒）。
+      if (_zPrimed && _zCount >= _zDelay + n + 960) {
+        int drop = _zCount - (_zDelay + n);
+        if (drop > 960) drop = 960;
+        if (drop > 0) {
+          _zRead = (_zRead + drop) % _zCap;
+          _zCount -= drop;
+          _zOverflowDrops += drop;
           _zWasUnderrun = YES;
         }
       }
@@ -2096,8 +2112,10 @@ static id rb_zego_process_config(int sampleRate, int channel) {
 
 - (void)enqueueFloats:(const float *)src count:(int)frames {
   @synchronized(self) {
-    // 积压上限 4 秒（48k）：端侧推理万一跟不上，丢最旧的，别把内存顶爆被系统杀掉
-    const int maxPend = 48000 * 4;
+    // 积压上限 1 秒（48k）：原来 4 秒，推理万一跟不上（热降频）会攒 4 秒旧语音，
+    // 恢复后一口气变声出来 = 对方听到 4 秒前的自己，且环被顶到 1 秒延迟下不来。
+    // 收到 1 秒：短暂抖动照常吸收，持续跟不上就尽早丢最旧的，牺牲少量丢字换延迟不失控。
+    const int maxPend = 48000;
     if (_pendN + frames > maxPend) {
       int drop = _pendN + frames - maxPend;
       if (drop > _pendN) drop = _pendN;
@@ -2249,8 +2267,8 @@ static id rb_zego_process_config(int sampleRate, int channel) {
         @synchronized(self) {
           ringMs = (int)(_zCount / 48);
         }
-        rb_flog(@"长通话遥测 热=%@ RTF=%.2f 单块=%.0fms 积压=%d 丢弃=%d 延迟=%.0fms(基准%.0fms) 环余量=%dms 断流=%d 已通话=%.1f分钟",
-                th, rtfT, avgT, _pendN, _pendDropped, _zDelay / 48.0, baseD / 48.0,
+        rb_flog(@"长通话遥测 热=%@ RTF=%.2f 单块=%.0fms 积压=%d 丢弃=%d 溢丢=%d 延迟=%.0fms(基准%.0fms) 环余量=%dms 断流=%d 已通话=%.1f分钟",
+                th, rtfT, avgT, _pendN, _pendDropped, _zOverflowDrops, _zDelay / 48.0, baseD / 48.0,
                 ringMs, _zUnderrunEvents, (nowT - _teleCallStart) / 60.0);
         _teleMsSum = 0.0;
         _teleBlocks = 0;
