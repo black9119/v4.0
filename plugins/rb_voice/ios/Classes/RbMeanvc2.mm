@@ -281,6 +281,10 @@ struct rb_meanvc2 {
 
   float spk[256] = {0};
   float gain = 1.0f;
+  // v4.0.45：换声可观测性。spkGen 每次成功换声纹自增，ditSinceSpk 记录
+  // "新声纹替换后又跑了几块 DiT"——>0 就证明新音色真的在出声，不是只改了变量。
+  int spkGen = 0;
+  int ditSinceSpk = 0;
 
   // ---- transport 48k ↔ 16k ----
   float dl[kResTaps] = {0};
@@ -906,6 +910,7 @@ static bool runDitChunk(rb_meanvc2 *c, int start, int end, int emitN) {
   c->kCache.swap(nextCacheK);
   c->vCache.swap(nextCacheV);
   c->cacheLen = nextCacheLen;
+  c->ditSinceSpk++; // v4.0.45：换声后已用新声纹合成过几块
 
   int nEmit = std::min(emitN, L);
   for (int f = 0; f < nEmit; f++) {
@@ -1052,8 +1057,20 @@ int rb_meanvc2_set_speaker(rb_meanvc2 *ctx, const char *modelsDir, const char *v
   ctx->kCache.clear();
   ctx->vCache.clear();
   ctx->cacheLen = 0;
+  ctx->spkGen++;      // v4.0.45：换声代际 +1
+  ctx->ditSinceSpk = 0; // 从这一刻起，DiT 出的每一块都是新音色
   ctx->lastErr[0] = 0;
   return 1;
+}
+
+// v4.0.45：热切可观测性——换声次数 / 换声后已合成块数 / 声纹指纹。
+int rb_meanvc2_spk_gen(rb_meanvc2 *ctx) { return ctx ? ctx->spkGen : 0; }
+int rb_meanvc2_dit_since_spk(rb_meanvc2 *ctx) { return ctx ? ctx->ditSinceSpk : 0; }
+float rb_meanvc2_spk_checksum(rb_meanvc2 *ctx) {
+  if (!ctx) return 0.0f;
+  float s = 0.0f;
+  for (int i = 0; i < 8; i++) s += ctx->spk[i] * (float)(i + 1);
+  return s;
 }
 
 // 位置表还能跑多少次 content（每次 160ms）。0 = 必须收段，否则下一次

@@ -78,6 +78,14 @@ void rb_meanvc2_set_gain(rb_meanvc2 *ctx, float gain);
 /// 调用方必须和 rb_meanvc2_process 互斥（原生侧用 _engLock 串行化）。
 int rb_meanvc2_set_speaker(rb_meanvc2 *ctx, const char *modelsDir, const char *voiceId);
 
+/// v4.0.45：热切可观测性。
+/// spk_gen 每次成功换声纹自增；dit_since_spk 表示换了之后又合成过多少块 DiT
+/// （>0 = 新音色确实在出声，而不是只改了个变量）；spk_checksum 是声纹前 8 维的
+/// 加权指纹，日志里对一下就知道"到底换成哪一条向量了"。
+int rb_meanvc2_spk_gen(rb_meanvc2 *ctx);
+int rb_meanvc2_dit_since_spk(rb_meanvc2 *ctx);
+float rb_meanvc2_spk_checksum(rb_meanvc2 *ctx);
+
 /// 推理耗时统计（毫秒），blocks 为 process 调用次数
 void rb_meanvc2_stats(rb_meanvc2 *ctx, double *avgMs, double *maxMs, int *blocks);
 void rb_meanvc2_reset_stats(rb_meanvc2 *ctx);

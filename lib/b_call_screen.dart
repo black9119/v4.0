@@ -44,6 +44,10 @@ class _BCallScreenState extends State<BCallScreen> {
   bool _accepting = false;
   bool _finishing = false;
   Map<String, dynamic>? _pendingInvite;
+  // v4.0.45：把"本通实际在用的音色"和"偏好（下一通用什么）"分开。
+  // 热切失败时界面不能再显示成一个已经生效的新音色。
+  String _voiceActual = '';
+  bool _voiceSwitching = false;
 
   @override
   void initState() {
@@ -210,6 +214,11 @@ class _BCallScreenState extends State<BCallScreen> {
             '接听：自动轮换音色 -> ${Globals.voiceLabel(autoId)}($autoId)');
         if (mounted) setState(() {});
       }
+      // v4.0.45：记下"本通实际在用的音色"，和"偏好"分开显示。
+      // 以前界面上只有 Globals.voiceModel（偏好），热切失败时标签照样是新音色，
+      // 用户看到的就是"切了没变"。
+      _voiceActual = Globals.voiceModel;
+      _voiceSwitching = false;
       RbVoice.instance.logf('接听：停铃声');
       await AudioManager().stop(); // 先停铃声，再开麦
       if (!_acceptStillValid(token)) return;
@@ -376,6 +385,7 @@ class _BCallScreenState extends State<BCallScreen> {
       _seconds = 0;
       _status = 'idle';
       _finishing = false;
+      _voiceSwitching = false; // v4.0.45：换声状态不跨通话残留
       if (mounted) setState(() {});
       final Map<String, dynamic>? pending = _pendingInvite;
       _pendingInvite = null;
@@ -407,6 +417,33 @@ class _BCallScreenState extends State<BCallScreen> {
 
   // ---------------- 变声预设（下拉选择） ----------------
 
+  /// 音色行显示：通话中显示"本通实际在用的"，非通话显示偏好；切换中显示"切换中…"。
+  String get _voiceRowValue {
+    if (_voiceSwitching) return '切换中…';
+    if (_status == 'in_call') {
+      return _voiceActual.isEmpty
+          ? '原声（本通）'
+          : '${Globals.voiceLabel(_voiceActual)}（本通）';
+    }
+    return Globals.voiceModel.isEmpty
+        ? '原声'
+        : Globals.voiceLabel(Globals.voiceModel);
+  }
+
+  /// 音色行下面的小字：把"本通"和"下一通"说清楚。
+  String get _voiceSubText {
+    final String actual = _voiceActual.isEmpty ? '原声' : Globals.voiceLabel(_voiceActual);
+    if (_status == 'in_call') {
+      if (Globals.voiceModel != _voiceActual) {
+        return '端侧音色：本通 $actual；下一通 ${Globals.voiceLabel(Globals.voiceModel)}';
+      }
+      return '端侧音色：$actual（通话中可实时切换）';
+    }
+    return Globals.voiceModel.isEmpty
+        ? '不变声，系统直采原声'
+        : '端侧音色：${Globals.voiceLabel(Globals.voiceModel)}（接听时启用）';
+  }
+
   String get _denoiseText {
     if (!Globals.denoiseOn) return '关';
     if (Globals.denoiseLevel <= 0) return '轻';
@@ -422,8 +459,11 @@ class _BCallScreenState extends State<BCallScreen> {
   }
 
   Future<void> _applyVoiceModel(String id) async {
+    final String prevPref = Globals.voiceModel;
+    final String prevActual = _voiceActual;
     setState(() {
       Globals.voiceModel = id;
+      _voiceSwitching = true;
     });
     await Globals.saveVoiceModel(id);
     // 手动切换后对齐自动轮换：序列音色从该位置继续，原声关闭自动轮换。
@@ -434,28 +474,37 @@ class _BCallScreenState extends State<BCallScreen> {
     if (!publishing) {
       RbVoice.instance.preload(id);
     }
-    if (!mounted) return;
-    setState(() {});
-    // 通话中才需要考虑“这通能不能当场生效”：如果这通是从「原声」接的，
-    // 原生采集压根没起，再改音色也只能等下一通。
-    // 这里必须真的下发一次：原生的 switchVoice 在 inline 运行中是直接拒绝的
-    // （装载持锁 0.3s 会卡死音频线程），以前界面不调用、却照样显示"已生效"，
-    // 用户会以为切成功了而实际没变。
+
     String timing;
     if (!publishing) {
       timing = '（接听后生效）';
+      _voiceActual = id; // 不在通话中，本通口径跟着偏好走
     } else if (!_zego.isNativeCaptureOn) {
       timing = '（本通从原声开始，下一通生效）';
     } else {
-      final bool ok = await _zego.setVoiceModel(id);
-      if (ok) {
+      // 通话中：真的下发一次，并按原生的结果码如实反映
+      final int code = await _zego.setVoiceModelCode(id);
+      if (code == 1) {
+        _voiceActual = id;
         timing = '（通话中已生效）';
+      } else if (code == 2) {
+        _voiceActual = id;
+        timing = '（已写入，音频恢复后立即生效）';
       } else {
-        timing = id.isEmpty
-            ? '（本通保持当前音色，下一通生效）'
-            : '（通话中未能切换，下一通生效）';
+        // 没切成功：偏好保留（下一通仍用新音色），但本通的事实必须说清楚，
+        // 界面标签不能继续假装已经切过去了。
+        final String why =
+            _zego.lastVoiceSwitchError.isNotEmpty ? _zego.lastVoiceSwitchError : '原因见 voice.log';
+        if (mounted) setState(() => _voiceSwitching = false);
+        _snack('本通未能切换到「${Globals.voiceLabel(id)}」：$why'
+            '；本通仍为「${prevActual.isEmpty ? '原声' : Globals.voiceLabel(prevActual)}」，下一通按新音色接听');
+        RbVoice.instance.logf('通话中切音色未生效 id=$id why=$why 本通=$prevActual 偏好=${Globals.voiceModel}');
+        if (mounted) setState(() {});
+        return;
       }
     }
+    if (mounted) setState(() => _voiceSwitching = false);
+    RbVoice.instance.logf('切音色 id=$id code_pref=$prevPref 本通=$_voiceActual $timing');
     _snack(id.isEmpty ? '已切回原声$timing' : '已切换：${Globals.voiceLabel(id)}$timing');
   }
 
@@ -946,15 +995,11 @@ class _BCallScreenState extends State<BCallScreen> {
               const SizedBox(height: 10),
               _pickerRow(
                   label: '端侧音色',
-                  value: Globals.voiceModel.isEmpty
-                      ? '原声'
-                      : Globals.voiceLabel(Globals.voiceModel),
+                  value: _voiceRowValue,
                   onTap: _openPresetPicker),
               const SizedBox(height: 6),
               Text(
-                Globals.voiceModel.isEmpty
-                    ? '不变声，系统直采原声'
-                    : '端侧音色：${Globals.voiceLabel(Globals.voiceModel)}${_status == "in_call" ? '（通话中可实时切换）' : '（接听时启用）'}',
+                _voiceSubText,
                 style: const TextStyle(color: Color(0x99FFFFFF), fontSize: 11),
               ),
               const SizedBox(height: 10),

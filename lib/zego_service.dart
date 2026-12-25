@@ -824,19 +824,37 @@ class ZegoService {
     }
   }
 
-  /// 通话中切换音色（MeanVC2，iOS 18+）。
+  /// v4.0.45：最近一次通话中切音色的失败原因（给界面显示）。
+  String lastVoiceSwitchError = '';
+
+  /// 通话中切换音色（MeanVC2，iOS 18+），返回结果码：
+  /// 1 = 本通已生效；2 = 声纹已写入、音频恢复后立即生效；0 = 失败。
   /// 两个 MeanVC2 音色之间走声纹热切、本通立即生效；切回原声仍下一通生效。
-  Future<bool> setVoiceModel(String id) async {
+  Future<int> setVoiceModelCode(String id) async {
     await Globals.saveVoiceModel(id);
     voiceFallbackReason = null;
-    if (!_customCapture || id.isEmpty) return false;
+    lastVoiceSwitchError = '';
+    if (id.isEmpty) {
+      lastVoiceSwitchError = '切回原声要下一通生效';
+      return 0;
+    }
+    if (!_customCapture) {
+      lastVoiceSwitchError = '本通没跑变声链路（原生采集没起来）';
+      return 0;
+    }
     try {
-      return await RbVoice.instance.setVoice(id);
+      final int code = await RbVoice.instance.setVoiceCode(id);
+      lastVoiceSwitchError = RbVoice.instance.lastVoiceSwitchError;
+      return code;
     } catch (e) {
       debugPrint('[RbVoice] 切换音色失败: $e');
-      return false;
+      lastVoiceSwitchError = '$e';
+      return 0;
     }
   }
+
+  Future<bool> setVoiceModel(String id) async =>
+      (await setVoiceModelCode(id)) > 0;
 
   Future<void> _stopNativeCapture() async {
     // 这里原来有 if (!_customCapture) return。问题在于"启用过程中途失败"的情形：

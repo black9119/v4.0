@@ -135,19 +135,36 @@ class RbVoice {
     return 0;
   }
 
-  /// 通话中切换音色。返回 true 表示端侧 MeanVC2 模型装载成功。
-  Future<bool> setVoice(String voice) async {
+  /// v4.0.45：最近一次通话中切音色的失败原因（界面要如实显示，不许"假成功"）。
+  String lastVoiceSwitchError = '';
+
+  /// 通话中切换音色，返回结果码：
+  /// 1 = 本通已生效；2 = 声纹已写入、音频恢复后立即生效；0 = 失败（原因见
+  /// [lastVoiceSwitchError]）。
+  Future<int> setVoiceCode(String voice) async {
     await _hook();
+    lastVoiceSwitchError = '';
     try {
-      final int? ok = await _channel.invokeMethod<int>(
+      final dynamic r = await _channel.invokeMethod<dynamic>(
         'setVoice',
         <String, dynamic>{'voice': voice},
       );
-      return ok == 1;
-    } catch (_) {
-      return false;
+      if (r is Map) {
+        lastVoiceSwitchError = (r['err'] ?? '').toString();
+        final dynamic c = r['code'];
+        if (c is int) return c;
+        return int.tryParse('$c') ?? 0;
+      }
+      if (r is int) return r; // 老版本原生只回 int
+      return 0;
+    } catch (e) {
+      lastVoiceSwitchError = '$e';
+      return 0;
     }
   }
+
+  /// 兼容旧调用：任意非 0 结果码都算"下发成功"。
+  Future<bool> setVoice(String voice) async => (await setVoiceCode(voice)) > 0;
 
   /// 音频链路一次性快照（权限/会话/路由/引擎采样率），排查用
   Future<Map<String, dynamic>> audioInfo() async {

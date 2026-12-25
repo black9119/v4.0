@@ -113,7 +113,10 @@ static void rb_log_footprint(NSString *tag) {
 - (BOOL)startEngineWithSessionSetup:(BOOL)doSessionSetup;
 - (void)teardownEngineKeepModel;
 - (BOOL)startInlineEngine;
-- (BOOL)liveSwitchVoice:(NSString *)voice;
+/// v4.0.45：返回 1=本通已生效 2=声纹已写入（音频恢复后立即生效） 0=失败（原因见 err）
+- (int)liveSwitchVoice:(NSString *)voice error:(NSString **)errOut;
+/// v4.0.45：换声后把"多出来的延迟"收回基准，让旧声尾巴尽快过去（只收不加，不丢基准内音频）
+- (void)trimDelayForVoiceSwitch;
 - (void)pushInlineOutput:(const float *)src count:(int)n;
 - (void)pushInlinePassthrough:(const float *)src count:(int)n;
 - (int)popInlineOutput:(int16_t *)dst count:(int)n;
@@ -232,6 +235,11 @@ static int rb_perm_int(void) {
   double _zLastSegLogAt;   // 上次打收段/跳推理日志的时刻
   int _mv2HealCount;       // 推理失败后就地重置引擎的次数（>3 才放弃本通）
   BOOL _zSkipActive;       // 正处在"静音跳过推理"状态（用于进入时打一次淡入）
+  // v4.0.45：通话中切音色必须"可判定、可回滚、可查证"
+  NSString *_lastVoiceSwitchErr; // 最近一次热切失败原因（回给 Dart 显示）
+  double _spkCheckAt;      // 换声后要复查"新声纹是否真的在出声"的时刻（0=不需要）
+  NSString *_spkCheckVoice;// 这次复查针对的目标音色
+  int _spkCheckGen;        // 换声时记下的 spk 代际
 
   // v4.0.40/5.0.2：长通话遥测（每 3 秒一行，排查"越打越差"是热降频还是积压）
   double _teleLastAt;    // 上次遥测日志时刻
@@ -351,20 +359,32 @@ static int rb_perm_int(void) {
       voice = ((NSDictionary *)call.arguments)[@"voice"];
     }
     if (![voice isKindOfClass:[NSString class]]) voice = @"";
-    // 通话中（inline 运行中）：不重建 103MB ONNX 会话，只热切 1KB 声纹。
-    if (_inline && _running) {
+    // 通话中切音色：只换 1KB 声纹，不重建 103MB ONNX 会话。
+    // v4.0.45：判定条件从 "inline && running" 放宽到 "模型会话还在"。
+    // 原来只要引擎因为断流/自愈/静音跳过暂时不在跑，这次点击就静默失败，
+    // 界面却已经把标签改成了新音色 —— 用户看到的就是"点了没变"。
+    // 现在：会话在就写声纹（返回 2 = 已写入，音频恢复即生效）；会话不在就带上原因返回 0。
+    if (_mv2 && rb_meanvc2_is_ready(_mv2)) {
       if (voice.length == 0 || ![voice hasPrefix:@"mv_"]) {
-        rb_flog(@"通话中切音色拒绝：只支持 MeanVC2 音色之间热切（收到 %@）",
+        NSString *why = @"只支持 MeanVC2 音色之间热切（切回原声要下一通生效）";
+        rb_flog(@"通话中切音色拒绝：%@（收到 %@）", why,
                 voice.length ? voice : @"原声");
-        dispatch_async(dispatch_get_main_queue(), ^{ result(@(0)); });
+        dispatch_async(dispatch_get_main_queue(), ^{
+          result(@{@"code" : @(0), @"voice" : voice ?: @"", @"err" : why});
+        });
         return;
       }
       // 只等当前一个推理块（约 20~30ms）跑完，在推理线程的锁边界替换 spk，
       // 不碰原生采集线程，也不销毁模型。
       dispatch_async(_workQueue, ^{
-        BOOL ok = [self liveSwitchVoice:voice];
+        NSString *why = nil;
+        int code = [self liveSwitchVoice:voice error:&why];
         dispatch_async(dispatch_get_main_queue(), ^{
-          result(@(ok ? 1 : 0));
+          result(@{
+            @"code" : @(code),
+            @"voice" : voice ?: @"",
+            @"err" : why ?: @""
+          });
         });
       });
       return;
@@ -372,8 +392,13 @@ static int rb_perm_int(void) {
     // 非通话中切音色要编译/装载模型，放后台队列，别卡主线程
     dispatch_async(_workQueue, ^{
       [self switchVoice:voice];
+      int code = self->_mv2Ready ? 1 : 0;
       dispatch_async(dispatch_get_main_queue(), ^{
-        result(self->_mv2Ready ? @1 : @0);
+        result(@{
+          @"code" : @(code),
+          @"voice" : voice ?: @"",
+          @"err" : code ? @"" : @"模型装载失败"
+        });
       });
     });
   } else if ([call.method isEqualToString:@"meanvcAvailable"]) {
@@ -638,21 +663,38 @@ static int rb_perm_int(void) {
 // ---------------- 模型目录与音色切换 ----------------
 
 /// 通话中热切音色：只替换 256 维声纹并清空 DiT KV cache，不重建 ONNX 会话。
-/// 返回 YES 表示已生效；失败时保留当前音色，下一通会按新偏好重新装载。
-- (BOOL)liveSwitchVoice:(NSString *)voice {
+/// v4.0.45 返回码：1 = 本通已生效（引擎在跑）；2 = 声纹已写入，音频恢复即生效；
+/// 0 = 失败，原因写进 errOut（Dart 侧据此回滚界面标签，不再"假成功"）。
+- (int)liveSwitchVoice:(NSString *)voice error:(NSString **)errOut {
   NSString *v = voice ?: @"";
+  if (errOut) *errOut = @"";
   @synchronized(self) {
-    if (!(_inline && _running && _mv2Ready && _mv2)) {
-      rb_flog(@"通话中热切音色失败：引擎/模型未就绪（当前 %@，目标 %@）",
+    // 只要会话还在就能换声纹：不再要求 _inline && _running。
+    // 原来引擎处于自愈/静音跳过/刚挂断的窗口时，点击被静默丢弃，
+    // 界面标签却已改，用户看到的就是"切换无效"。
+    if (!_mv2 || !rb_meanvc2_is_ready(_mv2)) {
+      if (errOut) *errOut = @"本通没跑变声引擎（模型未装载），下一通生效";
+      rb_flog(@"通话中热切音色失败：模型会话不在（当前 %@，目标 %@）",
               _voice.length ? _voice : @"原声", v.length ? v : @"原声");
-      return NO;
+      return 0;
     }
-    if ([_voice isEqualToString:v]) return YES;
-    if (![v hasPrefix:@"mv_"]) return NO;
+    if (![v hasPrefix:@"mv_"]) {
+      if (errOut) *errOut = @"只支持 MeanVC2 音色之间热切";
+      return 0;
+    }
+    if ([_voice isEqualToString:v]) {
+      // 已经是这个音色：确认声纹真的在会话里（代际>0 说明写过），
+      // 否则按"还没写过"再写一次，避免变量对了而声纹是旧的。
+      if (rb_meanvc2_spk_gen(_mv2) > 0) {
+        rb_flog(@"通话中切音色：目标 %@ 已经是当前音色，无需重复写入", v);
+        return (_inline && _running) ? 1 : 2;
+      }
+    }
     NSString *dir = [self meanvc2ModelsDir];
     if (dir.length == 0) {
+      if (errOut) *errOut = @"找不到模型目录";
       rb_flog(@"通话中热切音色失败：模型目录找不到");
-      return NO;
+      return 0;
     }
     NSString *oldVoice = [_voice copy] ?: @"";
     CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
@@ -661,13 +703,43 @@ static int rb_perm_int(void) {
     [_engLock lock];
     int rc = rb_meanvc2_set_speaker(_mv2, dir.UTF8String, v.UTF8String);
     const char *err = _mv2 ? rb_meanvc2_last_error(_mv2) : "no model";
+    int spkGen = rb_meanvc2_spk_gen(_mv2);
+    int ditSince = rb_meanvc2_dit_since_spk(_mv2);
+    float cs = rb_meanvc2_spk_checksum(_mv2);
     if (rc == 1) _voice = [v copy];
     [_engLock unlock];
-    rb_flog(@"通话中热切音色 %@ → %@ 结果=%d 耗时=%.1fms err=%s",
+    BOOL live = (_inline && _running);
+    rb_flog(@"通话中热切音色 %@ → %@ 结果=%d 耗时=%.1fms 生效=%@ spk代=%d 已合成块=%d 指纹=%.3f err=%s",
             oldVoice.length ? oldVoice : @"-", v, rc,
             (CFAbsoluteTimeGetCurrent() - t0) * 1000.0,
+            live ? @"本通" : @"等音频恢复", spkGen, ditSince, cs,
             err && err[0] ? err : "-");
-    return rc == 1;
+    if (rc != 1) {
+      _lastVoiceSwitchErr = [(err && err[0]) ? [NSString stringWithUTF8String:err] : @"声纹写入失败" copy];
+      if (errOut) *errOut = _lastVoiceSwitchErr;
+      return 0;
+    }
+    _lastVoiceSwitchErr = nil;
+    // 换声后 250ms 复查一次"新声纹是否真的合成出声音了"，日志里可自证。
+    _spkCheckAt = CFAbsoluteTimeGetCurrent() + 0.25;
+    _spkCheckVoice = [v copy];
+    _spkCheckGen = spkGen;
+    if (live) [self trimDelayForVoiceSwitch];
+    return live ? 1 : 2;
+  }
+}
+
+/// 换声后把"多出来的延迟"收回基准：自适应涨上去的延迟线里躺着几档旧音色的
+/// 已合成音频，不收回去，用户会在点了切换后又听 200ms 旧声才变。
+/// 只做"收延迟"（走既有 _zTrimPending 分档 + 淡入），不丢基准延迟内的音频。
+- (void)trimDelayForVoiceSwitch {
+  @synchronized(self) {
+    int base = (_zDelayBase > 0 ? _zDelayBase : RB_MEANVC2_BASE_DELAY);
+    if (_zDelay > base) {
+      _zTrimPending += (_zDelay - base);
+      _zDelay = base;
+      rb_flog(@"换声：延迟线收回基准 %.0fms（旧音色尾巴尽快过去）", base / 48.0);
+    }
   }
 }
 
@@ -1204,6 +1276,9 @@ static id rb_zego_process_config(int sampleRate, int channel) {
   _zLastSegLogAt = 0;
   _mv2HealCount = 0;
   _zSkipActive = NO;
+  _spkCheckAt = 0;          // v4.0.45：换声复查标记每通清零
+  _spkCheckVoice = nil;
+  _lastVoiceSwitchErr = nil;
   _teleLastAt = 0;
   _teleCallStart = CFAbsoluteTimeGetCurrent();
   _teleMsSum = 0;
@@ -2379,6 +2454,33 @@ static id rb_zego_process_config(int sampleRate, int channel) {
     CFTimeInterval dt = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0;
     _workMsTotal += dt;
     _workBlocks++;
+    // v4.0.45：换声 250ms 后复查一次——新声纹到底有没有合成出声音。
+    // 日志里"换声后已合成DiT块>0"就是铁证，下次不用再靠猜。
+    BOOL spkCheckDue = NO;
+    NSString *spkCheckVoice = nil;
+    int spkCheckGen = -1;
+    @synchronized(self) {
+      if (_spkCheckAt > 0 && CFAbsoluteTimeGetCurrent() >= _spkCheckAt) {
+        _spkCheckAt = 0;
+        spkCheckDue = YES;
+        spkCheckVoice = _spkCheckVoice; // 在锁内取，避免和换声线程改 ivar 打架
+        spkCheckGen = _spkCheckGen;
+      }
+    }
+    if (spkCheckDue) {
+      int gen = -1, since = -1;
+      float cs = 0.0f;
+      if (mv2) {
+        [_engLock lock];
+        gen = rb_meanvc2_spk_gen(mv2);
+        since = rb_meanvc2_dit_since_spk(mv2);
+        cs = rb_meanvc2_spk_checksum(mv2);
+        [_engLock unlock];
+      }
+      rb_flog(@"换声复查 目标=%@ spk代=%d(换声时%d) 换声后已合成DiT块=%d 指纹=%.3f → %@",
+              spkCheckVoice ?: @"-", gen, spkCheckGen, since, cs,
+              since > 0 ? @"新音色已在出声" : @"还没出声（静音/断流中，恢复后立即生效）");
+    }
     _teleMsSum += dt;
     _teleBlocks++;
     {
