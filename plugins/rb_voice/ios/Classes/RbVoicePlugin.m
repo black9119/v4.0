@@ -207,6 +207,15 @@ static int rb_perm_int(void) {
   int _zTrimPending;     // 延迟线回落后待从环形缓冲头部真实丢掉的样本数（否则只是改了变量，实际延迟不降）
   int _zOverflowDrops;   // 推理恢复后输出快于实时，环形缓冲积压超过延迟线目标而被丢掉的样本数（诊断）
   double _zLastUnderrunAt; // 最近一次真断流的时刻（秒），15 秒无断流就回落
+  // v4.0.43：content 位置表只有 (1,5000,256)，跑到 3.3 分钟必然切空 →
+  // /Add_10 形状错 → 整通退原声。到点前找一处静音收段重置，把通话续下去。
+  int _zSegmentResets;     // 本通收段次数
+  int _zSkipSilentChunks;  // 静音期跳过推理的块数（省 CPU，避免热降频）
+  int _zSilentRun;         // 连续静音块数（到阈值才开始跳推理）
+  BOOL _zNeedSegmentReset; // 已到位置表上限，等推理线程在 _engLock 内收段
+  double _zLastSegLogAt;   // 上次打收段/跳推理日志的时刻
+  int _mv2HealCount;       // 推理失败后就地重置引擎的次数（>3 才放弃本通）
+
   // v4.0.40/5.0.2：长通话遥测（每 3 秒一行，排查"越打越差"是热降频还是积压）
   double _teleLastAt;    // 上次遥测日志时刻
   double _teleCallStart; // 本通变声引擎开始时刻
@@ -1165,6 +1174,13 @@ static id rb_zego_process_config(int sampleRate, int channel) {
   _zLastUnderrunAt = 0;
   _zTrimPending = 0;
   _zOverflowDrops = 0;
+  // v4.0.43 新增：位置表收段/静音跳过/引擎自愈，按通清零
+  _zSegmentResets = 0;
+  _zSkipSilentChunks = 0;
+  _zSilentRun = 0;
+  _zNeedSegmentReset = NO;
+  _zLastSegLogAt = 0;
+  _mv2HealCount = 0;
   _teleLastAt = 0;
   _teleCallStart = CFAbsoluteTimeGetCurrent();
   _teleMsSum = 0;
@@ -1592,13 +1608,22 @@ static id rb_zego_process_config(int sampleRate, int channel) {
       // 说出声后若环里比「延迟线 + 一帧」还多出至少一帧，就从头部丢一帧并淡入接上，
       // 让实际缓冲回到延迟线目标（与回落用同一套淡入，不会咔哒）。
       if (_zPrimed && _zCount >= _zDelay + n + 960) {
-        int drop = _zCount - (_zDelay + n);
-        if (drop > 960) drop = 960;
-        if (drop > 0) {
-          _zRead = (_zRead + drop) % _zCap;
-          _zCount -= drop;
-          _zOverflowDrops += drop;
-          _zWasUnderrun = YES;
+        // v4.0.43：先收延迟，再谈丢样。过载恢复后工作线程快于实时，环里积压顶满，
+        // 原来这里直接丢帧，听感上是"咔"；现在把延迟线压回基准一档、剩下的交给
+        // _zTrimPending 分档带淡入丢。只有延迟已在基准还积压，才走丢弃兜底。
+        if (_zDelay > _zDelayBase) {
+          _zDelay -= 960;
+          if (_zDelay < _zDelayBase) _zDelay = _zDelayBase;
+          _zTrimPending += 960;
+        } else {
+          int drop = _zCount - (_zDelay + n);
+          if (drop > 960) drop = 960;
+          if (drop > 0) {
+            _zRead = (_zRead + drop) % _zCap;
+            _zCount -= drop;
+            _zOverflowDrops += drop;
+            _zWasUnderrun = YES;
+          }
         }
       }
       int r = _zRead;
@@ -1821,7 +1846,15 @@ static id rb_zego_process_config(int sampleRate, int channel) {
 /// 慢速平滑（每块 5%，约 2 秒收敛），不会出抽吸感。
 - (void)normalizeForMeanvc2:(const float *)in count:(int)n out:(float *)dst {
   double sq = 0.0;
-  for (int i = 0; i < n; i++) sq += (double)in[i] * (double)in[i];
+  for (int i = 0; i < n; i++) {
+    // v4.0.43：进模型前把 NaN/Inf/超幅值清掉。Zego 上一级偶发坏帧直接喂进
+    // ORT，轻则一段静音，重则在 Add/MatMul 上抛错把整通打成原声。
+    float v = in[i];
+    if (!isfinite(v)) v = 0.0f;
+    if (v > 4.0f) v = 4.0f;
+    else if (v < -4.0f) v = -4.0f;
+    sq += (double)v * (double)v;
+  }
   double rms = (n > 0) ? sqrt(sq / (double)n) : 0.0;
   // v32：门控用的"人到底有没有在说话"，必须取乘输入增益之前的原始电平。
   // 取完输入增益后的值会被 _agcGain 抬到 -20dBFS，门就永远是开的。
@@ -1846,7 +1879,11 @@ static id rb_zego_process_config(int sampleRate, int channel) {
   }
   float gg = (_agcGain > 0.01) ? (float)_agcGain : 1.0f;
   for (int i = 0; i < n; i++) {
-    float v = in[i] * gg;
+    float v = in[i];
+    if (!isfinite(v)) v = 0.0f;
+    if (v > 4.0f) v = 4.0f;
+    else if (v < -4.0f) v = -4.0f;
+    v *= gg;
     if (v > 0.99f) v = 0.99f;
     if (v < -0.99f) v = -0.99f;
     dst[i] = v;
@@ -2035,13 +2072,38 @@ static id rb_zego_process_config(int sampleRate, int channel) {
   }
 
   if (mv2On) {
+    const float *mvIn = proc;
     if (_nsBuf) {
       // MeanVC2 走这个：先把电平拉到 -20 dBFS 再进模型
       [self normalizeForMeanvc2:proc count:frames out:_nsBuf];
-      [self enqueueFloats:_nsBuf count:frames];
-    } else {
-      [self enqueueFloats:proc count:frames];
+      mvIn = _nsBuf;
     }
+    // v4.0.43 静音跳过推理：门已彻底关死（输入低于 -56dBFS 且门 < 0.02）时
+    // 不再每 20ms 跑一遍 content+DiT+vocoder。真机日志里静音段 3 秒照样 256 次
+    // 推理、单块 20ms，纯烧 CPU 抬热；热一进 fair，说话的块就 RTF>1 开始丢帧。
+    // 静音期改成直通（此时直通本身在 -56dBFS 以下，对面听不见），时间轴照常走，
+    // 恢复说话时模型状态是连续的。
+    if (_zInRmsSm <= 0.0016 && _zGateSm < 0.02) {
+      if (_zSilentRun < 1000000) _zSilentRun++;
+      if (_zSilentRun >= 15) { // 连续 300ms 才算真静音，避免吞掉句首
+        float tmp[1024];
+        for (int off = 0; off < frames; off += 1024) {
+          int m = frames - off;
+          if (m > 1024) m = 1024;
+          for (int i = 0; i < m; i++) tmp[i] = proc[off + i];
+          [self pushInlinePassthrough:tmp count:m];
+        }
+        _zSkipSilentChunks++;
+        if (_zSkipSilentChunks % 500 == 0) {
+          rb_flog(@"inline：静音跳过推理 累计%d块（省 %.0f 秒推理），单块耗时不再叠加到热的头上",
+                  _zSkipSilentChunks, _zSkipSilentChunks * 0.02);
+        }
+        return;
+      }
+    } else {
+      _zSilentRun = 0;
+    }
+    [self enqueueFloats:mvIn count:frames];
     return;
   }
 
@@ -2117,12 +2179,25 @@ static id rb_zego_process_config(int sampleRate, int channel) {
     // 收到 1 秒：短暂抖动照常吸收，持续跟不上就尽早丢最旧的，牺牲少量丢字换延迟不失控。
     const int maxPend = 48000;
     if (_pendN + frames > maxPend) {
-      int drop = _pendN + frames - maxPend;
-      if (drop > _pendN) drop = _pendN;
+      int over = _pendN + frames - maxPend;
+      // v4.0.43：丢弃按整帧对齐（960 的整数倍）。原来按任意样本数 memmove，
+      // 队列相位被切开，模型看到的流被切在帧中间，接缝更容易听到"咔"；
+      // 对齐后每次丢掉的都是完整的 20ms 帧，接缝由延迟线的淡入接管。
+      int drop = ((over + RB_WORK_CHUNK - 1) / RB_WORK_CHUNK) * RB_WORK_CHUNK;
+      if (drop > _pendN) drop = (_pendN / RB_WORK_CHUNK) * RB_WORK_CHUNK;
       if (drop > 0) {
         memmove(_pend, _pend + drop, (size_t)(_pendN - drop) * sizeof(float));
         _pendN -= drop;
         _pendDropped += drop;
+        // 丢掉的是最旧的数据 = 时间轴上直接跳了一段，让下一次取数做淡入
+        _zWasUnderrun = YES;
+      }
+    }
+    // v4.0.43：位置表快用完了（剩 50 次 content ≈ 8 秒）就找静音收段。
+    // 静音里重置流状态，听不出接缝；一直没静音就让引擎内部兜底强制收段。
+    if (_mv2Ready && _mv2 && !_zNeedSegmentReset) {
+      if (rb_meanvc2_pos_left(_mv2) <= 50 && _zInRmsSm <= 0.0016) {
+        _zNeedSegmentReset = YES;
       }
     }
     if (_pendCap < _pendN + frames) {
@@ -2204,6 +2279,19 @@ static id rb_zego_process_config(int sampleRate, int channel) {
     rb_meanvc2 *mv2 = NULL;
     [_engLock lock];
     mv2 = _mv2;
+    // v4.0.43：位置表到顶前在静音处收段（flush 尾巴 + 清流式状态，延迟线不动）。
+    // 放在 _engLock 里、和 process 串行，才不会在推理中途把 ctx 状态清掉。
+    if (mv2 && _zNeedSegmentReset) {
+      _zNeedSegmentReset = NO;
+      if (rb_meanvc2_segment_reset(mv2)) {
+        _zSegmentResets++;
+        rb_flog(@"inline：content 位置表到顶，静音处收段重置（第%d次）——不重置就是 3.3 分钟全通回退原声",
+                _zSegmentResets);
+      } else {
+        rb_flog(@"inline：收段重置失败：%s（引擎随后按失败处理）",
+                rb_meanvc2_last_error(mv2));
+      }
+    }
     @try {
       if (mv2) {
         outN = rb_meanvc2_process(mv2, n > 0 ? in : NULL, n, out, RB_WORK_CHUNK * 2);
@@ -2219,9 +2307,23 @@ static id rb_zego_process_config(int sampleRate, int channel) {
     }
     [_engLock unlock];
     if (engineBad) {
-      // 不能把 _mv2Ready 留在 YES：那样后续每一帧都会喂给已 failed 的引擎，
-      // 输出恒为 0，对方听到整通静音。降级回 WSOLA/直通并明确落盘。
-      rb_flog(@"MeanVC2 推理失败，本通回退（不再使用引擎）：%.200s", errBuf);
+      // v4.0.43：不再"一次失败整通退原声"。先就地重置引擎把这一通续下去
+      // （清 failed/流状态/位置，ONNX 会话不重建），连续 3 次还救不回来才降级。
+      BOOL healed = NO;
+      if (mv2 && _mv2HealCount < 3) {
+        [_engLock lock];
+        rb_meanvc2_reset(mv2); // 清 failed + 流状态 + transport，ONNX 会话保留
+        healed = rb_meanvc2_is_ready(mv2);
+        [_engLock unlock];
+        if (healed) _mv2HealCount++;
+      }
+      if (healed) {
+        rb_flog(@"MeanVC2 推理失败（第%d次自愈），已就地重置引擎继续变声：%.160s",
+                _mv2HealCount, errBuf);
+        continue; // 这一块输出丢弃，下一块按新状态接着跑
+      }
+      rb_flog(@"MeanVC2 推理失败，自愈%d次无效，本通回退（不再使用引擎）：%.160s",
+              _mv2HealCount, errBuf);
       @synchronized(self) {
         _mv2Ready = NO;
       }
@@ -2267,9 +2369,10 @@ static id rb_zego_process_config(int sampleRate, int channel) {
         @synchronized(self) {
           ringMs = (int)(_zCount / 48);
         }
-        rb_flog(@"长通话遥测 热=%@ RTF=%.2f 单块=%.0fms 积压=%d 丢弃=%d 溢丢=%d 延迟=%.0fms(基准%.0fms) 环余量=%dms 断流=%d 已通话=%.1f分钟",
+        rb_flog(@"长通话遥测 热=%@ RTF=%.2f 单块=%.0fms 积压=%d 丢弃=%d 溢丢=%d 延迟=%.0fms(基准%.0fms) 环余量=%dms 断流=%d 段重置=%d 静跳=%d 位余=%d 已通话=%.1f分钟",
                 th, rtfT, avgT, _pendN, _pendDropped, _zOverflowDrops, _zDelay / 48.0, baseD / 48.0,
-                ringMs, _zUnderrunEvents, (nowT - _teleCallStart) / 60.0);
+                ringMs, _zUnderrunEvents, _zSegmentResets, _zSkipSilentChunks,
+                _mv2 ? rb_meanvc2_pos_left(_mv2) : -1, (nowT - _teleCallStart) / 60.0);
         _teleMsSum = 0.0;
         _teleBlocks = 0;
       }

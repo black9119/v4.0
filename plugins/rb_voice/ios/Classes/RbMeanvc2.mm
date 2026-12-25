@@ -46,6 +46,19 @@ constexpr int kWindow = 19;
 constexpr int kStride = 16;
 constexpr int kOffsetInit = 8;
 constexpr int kOffsetStep = 4;
+// content_160ms.onnx 里 Constant_256 是一张 (1,5000,256) 的位置表，每次 content
+// 调用按 offset 切 12 行（offset-8 .. offset+4）。offset 无界增长，跑到表尾以后
+// Slice 切出的行数不足 12，紧接着 /Add_10（q·pos_bias_u + k·pos_bias_v）两边
+// 形状对不上，ORT 直接抛 "Non-zero status code ... Add node /Add_10"，整通回退原声。
+// 上限：8 + 4*n + 4 <= 5000 → n <= 1247（1247 × 160ms ≈ 3.33 分钟），与真机日志
+// 3.5 分钟崩掉的时刻吻合。这里按表长反算安全上限，不写死 1247。
+#ifdef RB_POS_TABLE_LEN_TEST
+// 仅供 Linux harness 用：把上限调小，几秒内就能触发收段路径做回归测试。
+constexpr int kPosTableLen = RB_POS_TABLE_LEN_TEST;
+#else
+constexpr int kPosTableLen = 5000;
+#endif
+constexpr int kPosWindow = 12;
 
 constexpr int kContentAtt = 6 * 4 * 8 * 128;
 constexpr int kContentCnn = 6 * 1 * 256 * 8;
@@ -289,7 +302,10 @@ struct rb_meanvc2 {
   uint64_t fbBase = 0;
 
   std::vector<float> att, cnn, attNext, cnnNext;
-  uint64_t nContent = 0;
+  uint64_t nContent = 0;   // 段内 content 调用数（决定位置表 offset）
+  uint64_t posBase = 0;    // 段起始的绝对帧号：abs = posBase + nContent*kStride
+                           // 收段时把 posBase 推到当前绝对帧号，nContent 归零，
+                           // 于是位置表从头用、而 fbank 音频索引继续往前走，不丢帧。
   std::deque<std::array<float, 256>> rows;
 
   std::deque<std::array<float, 256>> cond;
@@ -442,6 +458,7 @@ static void resetStream(rb_meanvc2 *c) {
   memset(c->att.data(), 0, c->att.size() * sizeof(float));
   memset(c->cnn.data(), 0, c->cnn.size() * sizeof(float));
   c->nContent = 0;
+  c->posBase = 0;
   c->rows.clear();
   c->cond.clear();
   c->condBase = 0;
@@ -549,7 +566,7 @@ static void emitCond(rb_meanvc2 *c) {
 }
 
 static bool runContent(rb_meanvc2 *c) {
-  int64_t iAbs = (int64_t)(c->nContent * kStride);
+  int64_t iAbs = (int64_t)(c->posBase + c->nContent * kStride);
   if (iAbs < (int64_t)c->fbBase) {
     setErr(c, "fbank underflow");
     return false;
@@ -625,7 +642,7 @@ done:
   if (!ok) return false;
   c->nContent++;
   emitCond(c);
-  uint64_t nextStart = c->nContent * kStride;
+  uint64_t nextStart = c->posBase + c->nContent * kStride;
   while (c->fbBase < nextStart && !c->fb.empty()) {
     c->fb.pop_front();
     c->fbBase++;
@@ -910,7 +927,7 @@ static bool runDitChunk(rb_meanvc2 *c, int start, int end, int emitN) {
 
 static bool pump(rb_meanvc2 *c) {
   if (c->finished || c->failed) return false;
-  while ((c->nContent * kStride + kWindow) <= c->nFrames) {
+  while ((c->posBase + c->nContent * kStride + kWindow) <= c->nFrames) {
     if (!runContent(c)) return false;
   }
   while (true) {
@@ -1039,11 +1056,59 @@ int rb_meanvc2_set_speaker(rb_meanvc2 *ctx, const char *modelsDir, const char *v
   return 1;
 }
 
+// 位置表还能跑多少次 content（每次 160ms）。0 = 必须收段，否则下一次
+// Slice 就越过 (1,5000,256) 表尾，/Add_10 形状错。
+int rb_meanvc2_pos_left(rb_meanvc2 *ctx) {
+  if (!ctx) return 0;
+  const int64_t maxCalls = (int64_t)((kPosTableLen - kPosWindow) / kOffsetStep);
+  int64_t left = maxCalls - (int64_t)ctx->nContent;
+  return left > 0 ? (int)left : 0;
+}
+
+// 收段：把 content 位置表回绕，音频时间轴不打断。
+// 只复位"跟着位置走"的状态——位置计数、content 的 att/cnn 缓存、DiT KV——
+// pcm / cond / mel / y / ditIndex 全部保留，所以不会有"入队了但没合成"的那
+// 最多 120ms 被丢掉（第一版是 flush+resetStream，实测每段丢 ~108ms，等于
+// 每 3.3 分钟在说话中间挖一个洞）。transport（48k 环、重采样状态）本来就不动。
+// 调用方必须与 process 互斥（原生侧持 _engLock）。
+static void segmentRewind(rb_meanvc2 *c) {
+  // 音频绝对帧号继续往前走，只把"段内位置"归零：位置表从头用，
+  // fbank/cond 索引靠 posBase 接着算，所以既不越界也不丢帧。
+  c->posBase += c->nContent * kStride;
+  c->nContent = 0;                                   // offset 回到 kOffsetInit
+  memset(c->att.data(), 0, c->att.size() * sizeof(float));
+  memset(c->cnn.data(), 0, c->cnn.size() * sizeof(float));
+  c->kCache.clear();
+  c->vCache.clear();
+  c->cacheLen = 0;
+}
+
+int rb_meanvc2_segment_reset(rb_meanvc2 *ctx) {
+  if (!ctx || !ctx->ready) return 0;
+  if (ctx->finished) {
+    // 已经 flush 收过尾的流，尾巴都输出完了，没有待合成音频，直接开新流
+    // （否则 finished 一直挂着，后续 process 恒返回 0，等于整通哑掉）。
+    resetStream(ctx);
+  } else {
+    segmentRewind(ctx); // 进行中：只回绕位置，pcm/cond/mel 保留，不留空洞
+  }
+  ctx->failed = 0;
+  ctx->lastErr[0] = 0;
+  return 1;
+}
+
 int rb_meanvc2_process(rb_meanvc2 *ctx, const float *in48, int frames,
                        float *out48, int outCap) {
   if (!ctx || !ctx->ready || ctx->failed) return 0;
   if (!out48 || outCap <= 0) return 0;
   if (frames > 0 && !in48) return 0;
+
+  // 位置表兜底：调用方忘了按 pos_left 收段也不能让它越界——越界就是
+  // /Add_10 形状错、content.Run 失败、整通退原声。这里强制收段重置。
+  if (frames > 0 && !ctx->finished && rb_meanvc2_pos_left(ctx) <= 0) {
+    ctx->lastErr[0] = 0;
+    rb_meanvc2_segment_reset(ctx);
+  }
 
   auto t0 = std::chrono::steady_clock::now();
   const Tables &t = getTables();
@@ -1056,7 +1121,14 @@ int rb_meanvc2_process(rb_meanvc2 *ctx, const float *in48, int frames,
       // 单次传入超大 frames（如整段 1s 以上）也不会把 b16 写越界。
       int take = std::min(frames - pos, 4800);
       for (int i = 0; i < take; i++) {
-        ctx->dl[ctx->dlw] = in48[pos + i];
+        float s = in48[pos + i];
+        // 输入保险：Zego 上一级链路偶发 NaN/Inf 或超幅值，喂进 ORT 之后
+        // 会在图里扩散成整通静音，或者在 Add 这类节点上直接报错。这里夹一遍，
+        // 代价是每个样本两个比较。
+        if (!std::isfinite(s)) s = 0.0f;
+        if (s > 4.0f) s = 4.0f;
+        else if (s < -4.0f) s = -4.0f;
+        ctx->dl[ctx->dlw] = s;
         ctx->dlw = (ctx->dlw + 1) % kResTaps;
         if (++ctx->decPhase >= 3) {
           ctx->decPhase = 0;

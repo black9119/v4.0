@@ -55,6 +55,14 @@ void rb_meanvc2_reset_ring(rb_meanvc2 *ctx);
 /// 清空流式状态（不销毁 ONNX 会话），换通话时调用。
 void rb_meanvc2_reset(rb_meanvc2 *ctx);
 
+/// content 位置表还能跑多少次（每次 160ms）。到 0 之前必须 segment_reset，
+/// 否则 Slice 越过表尾，/Add_10 形状错、content.Run 失败、整通退原声。
+int rb_meanvc2_pos_left(rb_meanvc2 *ctx);
+
+/// 收段：把 content 位置表回绕（位置计数 + att/cnn + DiT KV 复位），
+/// pcm/cond/mel 保留，音频时间轴不打断、不留空洞。必须与 process 互斥。
+int rb_meanvc2_segment_reset(rb_meanvc2 *ctx);
+
 void rb_meanvc2_destroy(rb_meanvc2 *ctx);
 
 /// 输出增益（默认 1.0；在 16k→48k 插值后乘）
