@@ -204,7 +204,13 @@ static int rb_perm_int(void) {
   int _zUnderrunEvents;  // 断流次数（不是样本数），用来自适应加延迟
   int _zUnderrunSeen;    // 上一次已处理到的断流次数（原来是 static，会跨通话串味）
   int _zDelayBase;       // 本路由下的目标延迟（自适应加长前的基准），降回来用
-  double _zLastUnderrunAt; // 最近一次真断流的时刻（秒），5 秒无断流就回落
+  int _zTrimPending;     // 延迟线回落后待从环形缓冲头部真实丢掉的样本数（否则只是改了变量，实际延迟不降）
+  double _zLastUnderrunAt; // 最近一次真断流的时刻（秒），15 秒无断流就回落
+  // v4.0.40/5.0.2：长通话遥测（每 3 秒一行，排查"越打越差"是热降频还是积压）
+  double _teleLastAt;    // 上次遥测日志时刻
+  double _teleCallStart; // 本通变声引擎开始时刻
+  double _teleMsSum;     // 本遥测周期内推理耗时累计(ms)
+  int _teleBlocks;       // 本遥测周期内推理块数
   NSRecursiveLock *_engLock; // 只锁"引擎生命周期"，推理期间不堵 Zego 采集回调
   BOOL _zRouteObserverOn;
   int _zCallbacks;       // 回调次数，用于首帧/异常日志
@@ -1153,6 +1159,11 @@ static id rb_zego_process_config(int sampleRate, int channel) {
   _zDelay = RB_MEANVC2_BASE_DELAY;
   _zDelayBase = RB_MEANVC2_BASE_DELAY;
   _zLastUnderrunAt = 0;
+  _zTrimPending = 0;
+  _teleLastAt = 0;
+  _teleCallStart = CFAbsoluteTimeGetCurrent();
+  _teleMsSum = 0;
+  _teleBlocks = 0;
   if (!_in16 || !_out16 || !_nsBuf || !_zIn || !_zOut || !_zRing || !_zIn48 || !_zOut48) {
     rb_flog(@"inline：缓冲分配失败");
     _running = NO;
@@ -1345,6 +1356,7 @@ static id rb_zego_process_config(int sampleRate, int channel) {
       _zLastUnderrunAt = now;
       if (_zDelay < RB_MEANVC2_MAX_DELAY) {
         _zDelay += 960;
+        _zTrimPending = 0; // 又要垫宽，作废还没执行的回落
         rb_flog(@"inline：检测到断流(第%d次)，延迟线放宽到 %.0fms", _zUnderrunEvents,
                 _zDelay / 48.0);
       }
@@ -1356,12 +1368,20 @@ static id rb_zego_process_config(int sampleRate, int channel) {
       // 原来垫了一级 20ms 的，永远达不到 base+40ms 的回落线，这一趟电话就白多 20ms，
       // 而且断流只要零散来几次，延迟只会一路往上爬、从不回头 —— 这就是
       // "越打越慢"的根因。
-      _zDelay -= 960;
-      if (_zDelay < (_zDelayBase > 0 ? _zDelayBase : RB_MEANVC2_BASE_DELAY)) {
-        _zDelay = (_zDelayBase > 0 ? _zDelayBase : RB_MEANVC2_BASE_DELAY);
+      // v4.0.40/5.0.2：原来只改 _zDelay 变量，出声后取数逻辑只要"环里够 n 个"就拿，
+      // 已垫高的 buffer 不会被排空，实际延迟并不会降。这里同时登记要真实丢掉的样本数，
+      // 由 popInlineOutput 在安全时从环头丢弃并做淡入，延迟才真的回到 60ms。
+      {
+        int minDelay = (_zDelayBase > 0 ? _zDelayBase : RB_MEANVC2_BASE_DELAY);
+        int newDelay = _zDelay - 960;
+        if (newDelay < minDelay) newDelay = minDelay;
+        int diff = _zDelay - newDelay;
+        _zDelay = newDelay;
+        if (diff > 0) _zTrimPending += diff;
       }
       _zLastUnderrunAt = now;
-      rb_flog(@"inline：15 秒无断流，延迟线收回到 %.0fms", _zDelay / 48.0);
+      rb_flog(@"inline：15 秒无断流，延迟线收回到 %.0fms（待丢弃 %d 样本）",
+              _zDelay / 48.0, _zTrimPending);
     }
   }
 
@@ -1546,6 +1566,15 @@ static id rb_zego_process_config(int sampleRate, int channel) {
     // 推理稍有停顿就连着报断流，延迟线 80ms 一跳，80ms 内被顶到 240ms。
     int need = _zPrimed ? n : (_zDelay + n);
     if (_zRing && _zCount >= need) {
+      // 延迟线回落：从环头真实丢掉延迟线收掉的样本，再用淡入接上（_zWasUnderrun 分支）
+      if (_zTrimPending > 0 && _zCount >= _zTrimPending + n) {
+        int drop = _zTrimPending;
+        if (drop > _zCap) drop = _zCap;
+        _zRead = (_zRead + drop) % _zCap;
+        _zCount -= drop;
+        _zTrimPending = 0;
+        _zWasUnderrun = YES;
+      }
       int r = _zRead;
       for (int i = 0; i < n; i++) {
         float v = _zRing[r];
@@ -2186,6 +2215,33 @@ static id rb_zego_process_config(int sampleRate, int channel) {
     CFTimeInterval dt = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0;
     _workMsTotal += dt;
     _workBlocks++;
+    _teleMsSum += dt;
+    _teleBlocks++;
+    {
+      // v4.0.40/5.0.2：长通话遥测——热状态 + RTF + 积压/丢弃 + 延迟线，每 3 秒一行。
+      // 判读：热=serious/critical 且 RTF 上升 → XR 热降频；热=nominal 但积压/丢弃涨 → 推理或调度问题。
+      CFTimeInterval nowT = CFAbsoluteTimeGetCurrent();
+      if (_teleLastAt == 0) _teleLastAt = nowT;
+      if (nowT - _teleLastAt >= 3.0) {
+        _teleLastAt = nowT;
+        double avgT = _teleBlocks > 0 ? _teleMsSum / (double)_teleBlocks : 0.0;
+        double rtfT = avgT / (double)(RB_WORK_CHUNK / 48.0);
+        NSString *th = @"unknown";
+        switch (NSProcessInfo.processInfo.thermalState) {
+          case NSProcessInfoThermalStateNominal: th = @"nominal"; break;
+          case NSProcessInfoThermalStateFair: th = @"fair"; break;
+          case NSProcessInfoThermalStateSerious: th = @"serious"; break;
+          case NSProcessInfoThermalStateCritical: th = @"critical"; break;
+          default: break;
+        }
+        int baseD = (_zDelayBase > 0 ? _zDelayBase : RB_MEANVC2_BASE_DELAY);
+        rb_flog(@"长通话遥测 热=%@ RTF=%.2f 单块=%.0fms 积压=%d 丢弃=%d 延迟=%.0fms(基准%.0fms) 断流=%d 已通话=%.1f分钟",
+                th, rtfT, avgT, _pendN, _pendDropped, _zDelay / 48.0, baseD / 48.0,
+                _zUnderrunEvents, (nowT - _teleCallStart) / 60.0);
+        _teleMsSum = 0.0;
+        _teleBlocks = 0;
+      }
+    }
     if (_workBlocks % 50 == 0) {
       // 每 50 次推理调用（约 1 秒音频）汇报一次单次耗时
       double rtf = (_workMsTotal / 50.0) / (RB_WORK_CHUNK / 48.0);
