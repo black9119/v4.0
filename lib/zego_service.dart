@@ -136,13 +136,13 @@ class ZegoService {
       // 通话模式：开启系统级回声消除，音量走通话音量
       await engine.setAudioDeviceMode(ZegoAudioDeviceMode.Communication);
 
-      // 3A：回声消除 + 自动增益 + 噪声抑制
-      await engine.enableAEC(true);
-      await engine.setAECMode(ZegoAECMode.Aggressive);
+      // 4.0.38：按 ZEGO 官方推荐，iOS 不调用 enableAEC（软件回声消除默认关闭、
+      // 系统 VPIO 硬件 AEC 更好），也不调用 enableAGC（避免把 AEC 残留回声当小声语音抬上去）。
+      // 之前强开 enableAEC(Aggressive) + enableAGC 叠加系统 AEC 且抬残留，是免提啸叫主因之一。
+      // 噪声抑制（ANS）保留：抑制 A 端周围环境音。
       await engine.enableANS(true);
       await engine.setANSMode(ZegoANSMode.Medium);
       await engine.enableTransientANS(true);
-      await engine.enableAGC(true);
 
       // 语音流：128kbps 单声道。
       // 48kbps 那档会把 4kHz 以上几乎全砍掉，变声后的女声一听就"闷、像对讲机"，
@@ -312,9 +312,10 @@ class ZegoService {
       await ZegoExpressEngine.instance.startPlayingStream(streamId);
       _startLevelMonitor();
       // 走听筒了，音量给满（听筒比扬声器轻 10dB 以上，80 会嫌小）
-      // Zego 拉流音量范围 0~200（100 只是默认值，不是上限）：A 端反馈外放声音偏小，
-      // A 端给到 200（约 +6dB），B 端保持 100。
-      final int playVolume = _userId == 'A_User' ? 200 : 100;
+      // Zego 拉流音量范围 0~200（100 只是默认值，不是上限）。
+      // 4.0.38：A 端 200→140，给喇叭留线性区，避免满幅失真使系统 AEC 失效而免提啸叫；
+      // B 端保持 100。
+      final int playVolume = _userId == 'A_User' ? 140 : 100;
       await ZegoExpressEngine.instance.setPlayVolume(streamId, playVolume);
       debugPrint('[Zego] 开始拉流 $streamId');
       RbVoice.instance.logf('Zego 开始拉流 $streamId');
