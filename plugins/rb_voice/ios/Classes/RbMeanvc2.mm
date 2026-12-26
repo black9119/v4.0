@@ -335,11 +335,27 @@ struct rb_meanvc2 {
   double maxCost = 0.0;
   int blocks = 0;
 
+  // v4.0.51：分段耗时（content / dit / vocoder 各自的 Run 用时），
+  // 用来在真机日志里证明"线程到底把哪一段压下来了"。
+  double secContentMs = 0.0;
+  double secDitMs = 0.0;
+  double secVocMs = 0.0;
+  int secContentN = 0;
+  int secDitN = 0;
+  int secVocN = 0;
+
   // scratch buffers to avoid per-call heap churn
   std::vector<float> condBuf;
   std::vector<float> xBuf, nxBuf;
   std::vector<float> melWin;
 };
+
+// v4.0.51：单调毫秒时钟，用于分段计时（content / dit / vocoder）
+static inline double rb_now_ms(void) {
+  return std::chrono::duration<double, std::milli>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
 
 static void setErr(rb_meanvc2 *c, const char *fmt, ...) {
   if (!c) return;
@@ -372,15 +388,20 @@ static OrtValue *makeTensor(rb_meanvc2 *c, void *data, size_t bytes, const int64
 
 static bool ortSessionCreate(rb_meanvc2 *c, const std::string &path,
                              OrtSessionOptions **soOut, OrtSession **sessOut,
-                             const char *tag) {
+                             const char *tag, int intraThreads) {
   OrtStatus *st = c->ort->CreateSessionOptions(soOut);
   if (st) {
     ortErr(c, st, "CreateSessionOptions");
     return false;
   }
-  // Single-threaded sessions: DiT is tiny per-op and multi-thread dispatch made
-  // it 2-5x slower in local measurements; content/vocoder are also short.
-  OrtStatus *trainSt = c->ort->SetIntraOpNumThreads(*soOut, 1);
+  // v4.0.51：会话内线程数按会话区分，不再三个会话一律单线程。
+  // XR 真机（iPhone11,8 / A12）实测：单线程时 DiT 3 步 + vocoder + content 合计
+  // 单块 17~18ms（RTF 0.88），只剩 12% 余量；通话几十秒后系统一降频就翻到
+  // 24~26ms（RTF 1.2 以上），队列见底 → 每秒二十多次断流 → A 端咔咔。
+  // 同机 5.0 侧把 DiT/vocoder 各起 2 线程后单块 11ms（RTF 0.56~0.70），余量 30%+。
+  // DiT 是每次 3 步的 CFM 采样、vocoder 是纯卷积上采样，两者都能从 2 线程受益；
+  // content 只有 7~8ms 且调用频繁，保持单线程，别和采集回调抢核。
+  OrtStatus *trainSt = c->ort->SetIntraOpNumThreads(*soOut, intraThreads > 0 ? intraThreads : 1);
   if (trainSt) c->ort->ReleaseStatus(trainSt);
   trainSt = c->ort->SetInterOpNumThreads(*soOut, 1);
   if (trainSt) c->ort->ReleaseStatus(trainSt);
@@ -608,8 +629,11 @@ static bool runContent(rb_meanvc2 *c) {
   {
     static const char *inNames[4] = {"fbank", "offset", "att_cache", "cnn_cache"};
     static const char *outNames[3] = {"bn", "att_cache_out", "cnn_cache_out"};
+    double _tSec = rb_now_ms();
     OrtStatus *st = c->ort->Run(c->sContent, nullptr, inNames, (const OrtValue *const *)in, 4,
                                 outNames, 3, out);
+    c->secContentMs += rb_now_ms() - _tSec;
+    c->secContentN++;
     if (st) {
       ortErr(c, st, "content.Run");
       goto done;
@@ -683,8 +707,11 @@ static bool runVocRun(rb_meanvc2 *c, int w0, int w1, int from, int to) {
   {
     static const char *inNames[1] = {"mel"};
     static const char *outNames[2] = {"real", "imag"};
+    double _tVoc = rb_now_ms();
     OrtStatus *st = c->ort->Run(c->sVoc, nullptr, inNames, (const OrtValue *const *)in, 1,
                                 outNames, 2, out);
+    c->secVocMs += rb_now_ms() - _tVoc;
+    c->secVocN++;
     if (st) {
       ortErr(c, st, "vocoder.Run");
       goto done;
@@ -869,8 +896,11 @@ static bool runDitChunk(rb_meanvc2 *c, int start, int end, int emitN) {
     {
       static const char *inNames[8] = {"x", "t", "r", "cond", "spk", "offset", "k_cache", "v_cache"};
       static const char *outNames[3] = {"u", "k_cache_out", "v_cache_out"};
+      double _tDit = rb_now_ms();
       OrtStatus *st = c->ort->Run(c->sDit, nullptr, inNames, (const OrtValue *const *)in, 8,
                                   outNames, 3, out);
+      c->secDitMs += rb_now_ms() - _tDit;
+      c->secDitN++;
       if (st) {
         ortErr(c, st, "dit.Run");
         goto done;
@@ -1008,14 +1038,16 @@ rb_meanvc2 *rb_meanvc2_create(const char *modelsDir, const char *voiceId) {
   if (st) { ortErr(c, st, "CreateCpuMemoryInfo"); return c; }
 
   std::string dir = modelsDir;
+  // v4.0.51：content=1（调用频繁、单次 7~8ms）/ DiT=2 / vocoder=2（两者都是
+  // 纯前向卷积栈，能线性吃到两个核）。真机 RTF 若反而变慢，把对应数字退回 1。
   if (!ortSessionCreate(c, dir + "/content_160ms.onnx", &c->soContent, &c->sContent,
-                        "load content_160ms.onnx"))
+                        "load content_160ms.onnx", 1))
     return c;
   if (!ortSessionCreate(c, dir + "/dit_120ms.onnx", &c->soDit, &c->sDit,
-                        "load dit_120ms.onnx"))
+                        "load dit_120ms.onnx", 2))
     return c;
   if (!ortSessionCreate(c, dir + "/vocoder.onnx", &c->soVoc, &c->sVoc,
-                        "load vocoder.onnx"))
+                        "load vocoder.onnx", 2))
     return c;
   if (!loadSpeaker(c, modelsDir, voiceId)) return c;
 
@@ -1268,6 +1300,36 @@ void rb_meanvc2_stats(rb_meanvc2 *ctx, double *avgMs, double *maxMs, int *blocks
   if (avgMs) *avgMs = ctx->blocks > 0 ? ctx->costSum / ctx->blocks : 0.0;
   if (maxMs) *maxMs = ctx->maxCost;
   if (blocks) *blocks = ctx->blocks;
+}
+
+// v4.0.51：取分段耗时（累计毫秒 + 调用次数），reset!=0 时清零。
+// 插件侧每 3 秒取一次并清，就得到"3 秒窗口内 content/dit/vocoder 各自多少 ms"。
+void rb_meanvc2_sections(rb_meanvc2 *ctx, double *contentMs, int *contentN,
+                         double *ditMs, int *ditN, double *vocMs, int *vocN,
+                         int reset) {
+  if (!ctx) {
+    if (contentMs) *contentMs = 0;
+    if (contentN) *contentN = 0;
+    if (ditMs) *ditMs = 0;
+    if (ditN) *ditN = 0;
+    if (vocMs) *vocMs = 0;
+    if (vocN) *vocN = 0;
+    return;
+  }
+  if (contentMs) *contentMs = ctx->secContentMs;
+  if (contentN) *contentN = ctx->secContentN;
+  if (ditMs) *ditMs = ctx->secDitMs;
+  if (ditN) *ditN = ctx->secDitN;
+  if (vocMs) *vocMs = ctx->secVocMs;
+  if (vocN) *vocN = ctx->secVocN;
+  if (reset) {
+    ctx->secContentMs = 0.0;
+    ctx->secDitMs = 0.0;
+    ctx->secVocMs = 0.0;
+    ctx->secContentN = 0;
+    ctx->secDitN = 0;
+    ctx->secVocN = 0;
+  }
 }
 
 void rb_meanvc2_reset_stats(rb_meanvc2 *ctx) {

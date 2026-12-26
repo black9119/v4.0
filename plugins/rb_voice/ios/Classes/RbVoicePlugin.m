@@ -31,7 +31,11 @@
 /// 代价是单向多 60ms，换"听得清"。
 /// v4.0.48：抬到 150ms，并且改成"生产端节流"而不是"超了就丢样"（见 drainEngine 的
 /// RB_PACE_* 逻辑与 popInlineOutput 的事故兜底）。
-#define RB_MEANVC2_MAX_DELAY 11520
+/// v4.0.51：抬到 180ms，并且继续用"生产端节流"而不是"超了就丢样"。
+/// XR 日志（13:37 那通）实测：150ms 基准下环余量在 0~200ms 之间反复打穿，
+/// 一打穿就是一批断流；垫子再厚 30ms 能把常态抖动整段吃掉。
+/// 代价是单向 +30ms，比每秒二十次咔咔划算。
+#define RB_MEANVC2_MAX_DELAY 13440
 /// v4.0.26：预缓冲基准 40ms → 60ms。
 /// v4.0.46：60ms → 120ms（5760 样本 @48k）。真机数据显示 A12 上推理抖动峰值远超 60ms，
 /// 60ms 垫子会周期性抽干，每抽干一次就是 20ms 空洞 + 淡入，一秒钟四次，听感就是
@@ -39,7 +43,7 @@
 /// v4.0.48：120ms → 150ms（7200 样本 @48k）。XR 日志（10:21 那通，18.2 秒）实测：
 /// 单块 p99=28ms、最大 53ms、首块 208~221ms，120ms 垫子在抖动峰值上仍会被抽干，
 /// 18 秒里欠载 369 次（20 次/秒）。150ms = 最坏单块 53ms + 一帧 20ms + 余量。
-#define RB_MEANVC2_BASE_DELAY 7200
+#define RB_MEANVC2_BASE_DELAY 8640
 /// v4.0.48：生产端节流。环水位一旦达到延迟线就停手，等 Zego 采集回调来取，
 /// 而不是"算多快跑多快、超出就丢样"。旧做法每秒丢 158ms 音频，那才是咔咔的根。
 #define RB_EMERGENCY_BACKLOG 19200
@@ -244,6 +248,14 @@ static int rb_perm_int(void) {
   int _zFadeLen;         // 下一次接缝的淡入样本数（288=6ms 常态 / 96=2ms 微洞 / 480=10ms 事故）
   int _zMicroGaps;       // 环里只差几个样本的小洞数（不记事件、只做 2ms 微淡化）
   int _zPaceSleeps;      // 生产端为等消费而主动让出 CPU 的次数（节流生效证据）
+  // v4.0.51：丢弃改成"低能量优先 + 升余弦交叉淡化"。真机上队列见底时每秒要丢
+  // 24.6% 的输入，旧做法在队头整块砍 + 6ms 硬淡入，接缝是波形相位跳变 → 咔咔。
+  // 现在改为在待推理队列里挑最安静的一整帧丢，接缝做 10ms 重叠交叉淡化。
+  int _zSpliceCross;     // 做过交叉淡化的接缝数（诊断）
+  int _zSpliceDropped;   // 因队列超限被丢掉的样本数（丢掉的那些，已过交叉淡化）
+  int _zSpliceHard;      // 没条件做 15ms 淡化、只能硬砍的接缝数（诊断，应远小于 _zSpliceCross）
+  double _zRtfSm;        // 平滑后的单块 RTF（引擎耗时 / 音频时长），>1 表示跑不动
+  double _zSecLastAt;    // 上次打印分段耗时的时刻（秒）
   // v4.0.48：入口速率观测。真机日志里回调 113~116 次/秒 × 480 帧 = 54~55.6k 样本/秒，
   // 比 48k 高 13~16%，和每秒被丢掉的 158ms 几乎一致——很可能是两条时钟不一致造成的
   // "无谓丢样"。这条计数只做观测，够判定后才敢上入口重采样。
@@ -852,6 +864,8 @@ static int rb_perm_int(void) {
     rb_flog(@"MeanVC2 装载耗时 %.0fms 结果=%d err=%s",
             (CFAbsoluteTimeGetCurrent() - _tLoad) * 1000.0, (int)_mv2Ready,
             err && err[0] ? err : "-");
+    rb_flog(@"引擎线程 v4.0.51：content=1 dit=2 vocoder=2（单线程时 XR 单块 17~18ms，"
+             "降频后翻到 24~26ms 就会欠载）");
     _mv2Primed = NO;
     _mv2LoggedBlocks = 0;
     // 通话前调过的增益要能续上
@@ -1297,6 +1311,12 @@ static id rb_zego_process_config(int sampleRate, int channel) {
   _zMicroGaps = 0;
   _zPaceSleeps = 0;
   _zInSamples = 0;
+  // v4.0.51：交叉淡化接缝 / 丢样 / 平滑 RTF / 分段耗时节奏，按通清零
+  _zSpliceCross = 0;
+  _zSpliceDropped = 0;
+  _zSpliceHard = 0;
+  _zRtfSm = 0.0;
+  _zSecLastAt = 0;
   // v4.0.43 新增：位置表收段/静音跳过/引擎自愈，按通清零
   _zSegmentResets = 0;
   _zSkipSilentChunks = 0;
@@ -1640,10 +1660,13 @@ static id rb_zego_process_config(int sampleRate, int channel) {
 // 否则会把 MeanVC2 的残余底噪一路放大，听起来就是持续的"沙沙电流声"（v32 修正）。
   if (rms > 0.003) {
     double want = 0.125 / rms; // 目标 RMS 0.125 ≈ -18 dBFS
-    if (want > 3.5) want = 3.5;
+    // v4.0.51：引擎跑不动（RTF>1.05）时把增益上限压到 1.6。真机日志里崩溃期
+    // 增益被推到 2.2~2.7，模型残余底噪和拼接痕迹一起被放大，咔咔更明显。
+    double cap = (_zRtfSm > 1.05) ? 1.6 : 3.5;
+    if (want > cap) want = cap;
     if (want < 0.6) want = 0.6;
     _zOutGain = _zOutGain * 0.8 + want * 0.2;
-    if (_zOutGain > 3.5) _zOutGain = 3.5;
+    if (_zOutGain > cap) _zOutGain = cap;
     if (_zOutGain < 0.6) _zOutGain = 0.6;
     static int sGainLog = 0;
     if (++sGainLog % 512 == 0) {
@@ -1816,16 +1839,18 @@ static id rb_zego_process_config(int sampleRate, int channel) {
           _zFadeLen = 288;
         } else {
           // v4.0.48：只差几个样本的小洞，旧版也记一次"断流事件"并做 6ms 淡入，
-          // 一秒二十次，听感就是一串小咔。现在改成 2ms 内淡出补上、不记事件，
-          // 淡入也只用 2ms——这种洞本来就是毫秒级，用长淡化反而更明显。
-          int f = rest < 96 ? rest : 96;
+          // 一秒二十次，听感就是一串小咔。改成毫秒级微淡化、不记断流事件。
+          // v4.0.51：洞小于 4ms(192 样本) 用 2ms 微淡化就够；更大的洞配 6ms，
+          // 而且淡入长度跟着洞走（原来是洞多大都用 2ms，大洞淡不干净，小洞又淡过头）。
+          int f = (rest < 192) ? (rest < 96 ? rest : 96) : 288;
+          if (f > rest) f = rest;
           for (int i = 0; i < f; i++) {
             float a = 1.0f - (float)(i + 1) / (float)f;
             dst[avail + i] = (int16_t)(tail * a * 32767.0f);
           }
           for (int i = f; i < rest; i++) dst[avail + i] = 0;
           _zMicroGaps++;
-          _zFadeLen = 96;
+          _zFadeLen = f;
         }
         _zWasUnderrun = YES;
       }
@@ -2367,11 +2392,75 @@ static id rb_zego_process_config(int sampleRate, int channel) {
       int drop = ((over + RB_WORK_CHUNK - 1) / RB_WORK_CHUNK) * RB_WORK_CHUNK;
       if (drop > _pendN) drop = (_pendN / RB_WORK_CHUNK) * RB_WORK_CHUNK;
       if (drop > 0) {
-        memmove(_pend, _pend + drop, (size_t)(_pendN - drop) * sizeof(float));
-        _pendN -= drop;
-        _pendDropped += drop;
-        // 丢掉的是最旧的数据 = 时间轴上直接跳了一段，让下一次取数做淡入
-        _zWasUnderrun = YES;
+        // ---- v4.0.51：丢"最安静的那一段"，并在接缝做 15ms 重叠相加交叉淡化 ----
+        // 旧做法永远从队头砍掉最旧的整帧：砍在哪里由队头决定，完全不管内容。
+        // 真机上（XR 13:37 那通）每秒要丢 24.6% 的输入，于是每秒二十多次
+        // "波形相位跳变"，A 端听到的就是咔咔。现在两步：
+        //   1) 在待推理队列里按整帧扫能量，挑最安静的一整段丢（说话间隙里丢，听不出来）；
+        //   2) 接缝处用 15ms 的升余弦做重叠相加淡化，前后两段平滑过渡，不再是硬接。
+        int bestAt = 0;
+        if (_pendN >= drop + RB_WORK_CHUNK) {
+          // 先把每个 20ms 帧的能量算一遍，再用滑动窗口找"最安静的连续几帧"。
+          // 队列上限 1 秒 + 一帧，所以最多 55 个块，O(N) 就够，别在音频锁里做平方级扫描。
+          const int nb = _pendN / RB_WORK_CHUNK;
+          const int nbUse = nb > 64 ? 64 : nb;
+          double blkE[64];
+          for (int b = 0; b < nbUse; b++) {
+            const float *p = _pend + b * RB_WORK_CHUNK;
+            double e = 0.0;
+            for (int i = 0; i < RB_WORK_CHUNK; i += 4) e += (double)p[i] * p[i];
+            blkE[b] = e;
+          }
+          int winBlk = (drop + RB_WORK_CHUNK - 1) / RB_WORK_CHUNK;
+          if (winBlk < 1) winBlk = 1;
+          if (winBlk <= nbUse) {
+            double best = 1e30;
+            // 从第 1 块起找：接缝前必须留出 15ms 尾巴才能做重叠相加，
+            // 队头第一块即使最安静也不选（选它就只能硬砍）。
+            for (int b = 1; b + winBlk <= nbUse; b++) {
+              double s = 0.0;
+              for (int k = 0; k < winBlk; k++) s += blkE[b + k];
+              if (s < best) {
+                best = s;
+                bestAt = b * RB_WORK_CHUNK;
+              }
+            }
+          }
+        }
+        // 交叉淡化必须做成"重叠相加"，不能是"砍完之后再从接缝前重放一段"：
+        //   接缝前 15ms 的尾巴（淡出）× 被丢那段之后 15ms 的开头（淡入），
+        //   两段在时间轴上叠着换过去，接缝前后波形都连续，既没有相位跳变也没有空白洞。
+        //   代价只是多垫 15ms，换来"丢 1/4 也听不出咔"。
+        const int cf = 720; // 15ms（离线验证 10/15/20ms 都不产生尖峰，15ms 命中率最高）
+        if (bestAt >= cf && bestAt + drop + cf <= _pendN) {
+          float pre[720];
+          float head[720];
+          memcpy(pre, _pend + bestAt - cf, (size_t)cf * sizeof(float));
+          memcpy(head, _pend + bestAt + drop, (size_t)cf * sizeof(float));
+          memmove(_pend + bestAt, _pend + bestAt + drop + cf,
+                  (size_t)(_pendN - bestAt - drop - cf) * sizeof(float));
+          _pendN -= drop + cf;
+          _pendDropped += drop;
+          _zSpliceDropped += drop;
+          for (int i = 0; i < cf; i++) {
+            double w = 0.5 - 0.5 * cos(M_PI * (double)(i + 1) / (double)cf);
+            _pend[bestAt - cf + i] =
+                (float)((double)pre[i] * (1.0 - w) + (double)head[i] * w);
+          }
+          _zSpliceCross++;
+          // 接缝已经在入队时换过去了，延迟线不能再补一次淡入，
+          // 否则同一个口子淡两遍，能量会被压出一个能听见的凹坑。
+          _zWasUnderrun = NO;
+        } else {
+          // 队头/队尾留不出 15ms 尾巴的极端情况：只能硬砍，交给延迟线的淡入接管。
+          memmove(_pend + bestAt, _pend + bestAt + drop,
+                  (size_t)(_pendN - bestAt - drop) * sizeof(float));
+          _pendN -= drop;
+          _pendDropped += drop;
+          _zSpliceDropped += drop;
+          _zSpliceHard++;
+          _zWasUnderrun = YES;
+        }
       }
     }
     // v4.0.43：位置表快用完了（剩 50 次 content ≈ 8 秒）就找静音收段。
@@ -2564,6 +2653,12 @@ static id rb_zego_process_config(int sampleRate, int channel) {
     CFTimeInterval dt = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0;
     _workMsTotal += dt;
     _workBlocks++;
+    // v4.0.51：平滑 RTF。>1 表示"合成一块的时间比这块音频本身还长"，
+    // 此时引擎注定追不上实时，必须降载 + 收增益（见 pushInlineOutput）。
+    {
+      double rtfNow = (dt > 0.0) ? (dt / (double)(RB_WORK_CHUNK / 48.0)) : 0.0;
+      _zRtfSm += (rtfNow - _zRtfSm) * 0.05;
+    }
     // v4.0.45：换声 250ms 后复查一次——新声纹到底有没有合成出声音。
     // 日志里"换声后已合成DiT块>0"就是铁证，下次不用再靠猜。
     BOOL spkCheckDue = NO;
@@ -2622,10 +2717,24 @@ static id rb_zego_process_config(int sampleRate, int channel) {
           posLeft = rb_meanvc2_pos_left(_mv2);
           [_engLock unlock];
         }
-        rb_flog(@"长通话遥测 热=%@ RTF=%.2f 单块=%.0fms 积压=%d 丢弃=%d 溢丢=%d 延迟=%.0fms(基准%.0fms) 环余量=%dms 断流=%d 微洞=%d 节流=%d 段重置=%d 静跳=%d 位余=%d 已通话=%.1f分钟",
+        rb_flog(@"长通话遥测 热=%@ RTF=%.2f 单块=%.0fms 积压=%d 丢弃=%d 溢丢=%d 延迟=%.0fms(基准%.0fms) 环余量=%dms 断流=%d 微洞=%d 节流=%d 段重置=%d 静跳=%d 拼接=%d 位余=%d 已通话=%.1f分钟",
                 th, rtfT, avgT, _pendN, _pendDropped, _zOverflowDrops, _zDelay / 48.0, baseD / 48.0,
                 ringMs, _zUnderrunEvents, _zMicroGaps, _zPaceSleeps, _zSegmentResets,
-                _zSkipSilentChunks, posLeft, (nowT - _teleCallStart) / 60.0);
+                _zSkipSilentChunks, _zSpliceCross, posLeft, (nowT - _teleCallStart) / 60.0);
+        // v4.0.51：分段耗时——thread 到底压住了哪一段，看这行。
+        // 3 秒窗口内各段累计毫秒 / 调用次数；引擎 RTF = 三段总耗时 / 3000ms。
+        if (_mv2) {
+          double cMs = 0, dMs = 0, vMs = 0;
+          int cN = 0, dN = 0, vN = 0;
+          [_engLock lock];
+          rb_meanvc2_sections(_mv2, &cMs, &cN, &dMs, &dN, &vMs, &vN, 1);
+          [_engLock unlock];
+          double secRtf = (cMs + dMs + vMs) / 3000.0;
+          rb_flog(@"分段耗时 content=%.1fms×%d dit=%.1fms×%d voc=%.1fms×%d（3 秒窗口）引擎RTF=%.2f 拼接=%d次 硬砍=%d次/%d样本",
+                  cN > 0 ? cMs / cN : 0.0, cN, dN > 0 ? dMs / dN : 0.0, dN,
+                  vN > 0 ? vMs / vN : 0.0, vN, secRtf, _zSpliceCross, _zSpliceHard,
+                  _zSpliceDropped);
+        }
         _teleMsSum = 0.0;
         _teleBlocks = 0;
       }
@@ -2709,9 +2818,11 @@ static id rb_zego_process_config(int sampleRate, int channel) {
   // v33：收尾时把这一通的延迟体检结论打一行，下次真机排查直接看这句，
   // 不用再从几百行 RTF 里算。断流次数多 = 垫子不够；一直在 base+40ms = 抖动长。
   if (_zCallbacks > 0) {
-    rb_flog(@"inline 收尾 回调=%d 次 最终延迟=%.0fms（基准 %.0fms）断流=%d 次 微洞=%d 次 节流=%d 次 溢丢=%d 样本 输出增益=%.2f",
+    rb_flog(@"inline 收尾 回调=%d 次 最终延迟=%.0fms（基准 %.0fms）断流=%d 次 微洞=%d 次 节流=%d 次 溢丢=%d 样本 拼接=%d 次 硬砍=%d 次/%d 样本 输出增益=%.2f",
             _zCallbacks, _zDelay / 48.0, _zDelayBase / 48.0, _zUnderrunEvents,
-            _zMicroGaps, _zPaceSleeps, _zOverflowDrops, _zOutGainSm);
+            _zMicroGaps, _zPaceSleeps, _zOverflowDrops, _zSpliceCross, _zSpliceHard,
+            _zSpliceDropped,
+            _zOutGainSm);
   }
   if (_inline) {
     // 顺序很重要：先把闸门关掉（回调进来会立刻 return），再去撤销 SDK 回调，

@@ -88,6 +88,12 @@ float rb_meanvc2_spk_checksum(rb_meanvc2 *ctx);
 
 /// 推理耗时统计（毫秒），blocks 为 process 调用次数
 void rb_meanvc2_stats(rb_meanvc2 *ctx, double *avgMs, double *maxMs, int *blocks);
+
+/// v4.0.51：分段耗时（累计毫秒 + 调用次数），reset!=0 时清零。
+/// 插件每 3 秒取一次并清，日志里就是"3 秒窗口 content=x ms×n dit=… voc=…"。
+void rb_meanvc2_sections(rb_meanvc2 *ctx, double *contentMs, int *contentN,
+                         double *ditMs, int *ditN, double *vocMs, int *vocN,
+                         int reset);
 void rb_meanvc2_reset_stats(rb_meanvc2 *ctx);
 
 /// 最近一次错误描述（创建/推理失败时用于日志）
