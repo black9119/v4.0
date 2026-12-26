@@ -24,11 +24,17 @@
 
 #define RB_FRAME_OUT 960 // 20ms @48k，Zego 自定义采集的标准帧长
 #define RB_WORK_CHUNK 960
-/// MeanVC2 流式引擎自带约 230ms 算法缓冲，延迟线只再垫 60ms 抹平推理抖动（见 RB_MEANVC2_BASE_DELAY）。
+/// MeanVC2 流式引擎自带约 230ms 算法缓冲，延迟线再垫一档抹平推理抖动（见 RB_MEANVC2_BASE_DELAY）。
+/// v4.0.46：基准从 60ms 抬到 120ms。XR 真机日志里（voice.log 09:17 那通）60ms 垫子
+/// 26 秒断流 110 次（约 4 次/秒），延迟被一档一档顶到 80ms 仍在断 —— 说明抖动峰值
+/// 已经超过 80ms，60ms 的垫子必然周期性抽干。120ms 能把常态抖动整段吃掉，
+/// 代价是单向多 60ms，换"听得清"。
 #define RB_MEANVC2_MAX_DELAY 11520
-/// v4.0.26：预缓冲基准从 40ms 提到 60ms，多垫 20ms 吸收 A12 纯 CPU 推理抖动，
-/// 减少偶发断流导致的咔咔声（端到端延迟 +20ms）。
-#define RB_MEANVC2_BASE_DELAY 2880
+/// v4.0.26：预缓冲基准 40ms → 60ms。
+/// v4.0.46：60ms → 120ms（5760 样本 @48k）。真机数据显示 A12 上推理抖动峰值远超 60ms，
+/// 60ms 垫子会周期性抽干，每抽干一次就是 20ms 空洞 + 淡入，一秒钟四次，听感就是
+/// "杂音多、听不清"。宁可直接垫厚，不要让它在通话里反复自己加。
+#define RB_MEANVC2_BASE_DELAY 5760
 
 // ---------------- 落盘日志（闪退后还能捞回来） ----------------
 // 真机闪退时 syslog 常常来不及抓，所以同时写一份到沙盒
@@ -226,6 +232,7 @@ static int rb_perm_int(void) {
   int _zTrimPending;     // 延迟线回落后待从环形缓冲头部真实丢掉的样本数（否则只是改了变量，实际延迟不降）
   int _zOverflowDrops;   // 推理恢复后输出快于实时，环形缓冲积压超过延迟线目标而被丢掉的样本数（诊断）
   double _zLastUnderrunAt; // 最近一次真断流的时刻（秒），15 秒无断流就回落
+  double _zLastRaiseAt;    // v4.0.46：最近一次"加长延迟线"的时刻（秒），加长限速 1 秒一档
   // v4.0.43：content 位置表只有 (1,5000,256)，跑到 3.3 分钟必然切空 →
   // /Add_10 形状错 → 整通退原声。到点前找一处静音收段重置，把通话续下去。
   int _zSegmentResets;     // 本通收段次数
@@ -944,9 +951,9 @@ static int rb_perm_int(void) {
     // v33：蓝牙不再强拉 90ms。这里原来写死"至少要 90ms"，但没有任何真机数据支撑，
     // 而它跟 applyInlineDelayForRate 里的 4320 是两处独立的硬编码 —— 一处改了一处
     // 没改，就会出现"蓝牙进来先被抬到 90ms，再被路由重设回 90ms"的僵局。
-    // 现在统一由基准 60ms 起步，真抖就由断流自适应 +20ms 一档往上加。
-    if (bt && _zDelay < 2880) {
-      _zDelay = 2880;
+    // 现在统一由基准 120ms 起步（v4.0.46），真抖再由断流自适应 +20ms 一档往上加。
+    if (bt && _zDelay < RB_MEANVC2_BASE_DELAY) {
+      _zDelay = RB_MEANVC2_BASE_DELAY;
     }
   }
   if (bt) {
@@ -1192,13 +1199,13 @@ static id rb_zego_process_config(int sampleRate, int channel) {
 }
 
 /// 按回调采样率/路由重设恒定延迟：
-///   有线 48k  → 60ms（够抹平 26ms 推理块的抖动）
-///   蓝牙 HFP  → 90ms（蓝牙链路抖动大，60ms 会掉字）
+///   有线 48k  → 120ms（实测 A12 上推理抖动峰值超过 80ms，60ms 必然周期性断流）
+///   蓝牙 HFP  → 120ms（同样由基准起步，真抖再由断流自适应一档一档加）
 /// v33：蓝牙那档从 90ms 降到 60ms。真机日志里蓝牙场景下并没有出现"必须垫 90ms
 /// 才不断流"的证据，90ms 是拍脑袋给的；现在断流会自适应 +20ms 一档往上加，
 /// 所以基准给低一档更合适——垫子不够它自己会长，垫多了没人替它收。
 - (void)applyInlineDelayForRate:(int)sr bluetooth:(BOOL)bt {
-  int delay = RB_MEANVC2_BASE_DELAY; // 60ms @48k；蓝牙同样靠自适应按需加长
+  int delay = RB_MEANVC2_BASE_DELAY; // 120ms @48k（v4.0.46 起）；蓝牙同样靠自适应按需加长
   _zDelayBase = delay;
   @synchronized(self) {
     _zTrimPending = 0; // 换格式/路由时环形缓冲整体清空，未执行的回落一并作废
@@ -1266,6 +1273,7 @@ static id rb_zego_process_config(int sampleRate, int channel) {
   _zDelay = RB_MEANVC2_BASE_DELAY;
   _zDelayBase = RB_MEANVC2_BASE_DELAY;
   _zLastUnderrunAt = 0;
+  _zLastRaiseAt = 0;
   _zTrimPending = 0;
   _zOverflowDrops = 0;
   // v4.0.43 新增：位置表收段/静音跳过/引擎自愈，按通清零
@@ -1473,7 +1481,12 @@ static id rb_zego_process_config(int sampleRate, int channel) {
     if (_zUnderrunEvents != _zUnderrunSeen) {
       _zUnderrunSeen = _zUnderrunEvents;
       _zLastUnderrunAt = now;
-      if (_zDelay < RB_MEANVC2_MAX_DELAY) {
+      // v4.0.46：加长限速，1 秒最多垫一档 20ms。
+      // 旧逻辑一次欠载就垫 20ms，而真机上一秒欠载 4 次 → 4 秒内顶到 120ms、
+      // 一分钟顶到 240ms 上限，之后就只能真丢样（日志里 溢丢 165120 样本）。
+      // 现在基准已经是 120ms，欠载也只是补几个样本的小洞，没有理由还狂加。
+      if (now - _zLastRaiseAt >= 1.0 && _zDelay < RB_MEANVC2_MAX_DELAY) {
+        _zLastRaiseAt = now;
         @synchronized(self) {
           _zDelay += 960;
           _zTrimPending = 0; // 又要垫宽，作废还没执行的回落
@@ -1491,7 +1504,7 @@ static id rb_zego_process_config(int sampleRate, int channel) {
       // "越打越慢"的根因。
       // v4.0.40/5.0.2：原来只改 _zDelay 变量，出声后取数逻辑只要"环里够 n 个"就拿，
       // 已垫高的 buffer 不会被排空，实际延迟并不会降。这里同时登记要真实丢掉的样本数，
-      // 由 popInlineOutput 在安全时从环头丢弃并做淡入，延迟才真的回到 60ms。
+      // 由 popInlineOutput 在安全时从环头丢弃并做淡入，延迟才真的回到基准 120ms。
       int pendingAfter = 0;
       @synchronized(self) {
         int minDelay = (_zDelayBase > 0 ? _zDelayBase : RB_MEANVC2_BASE_DELAY);
@@ -1754,16 +1767,41 @@ static id rb_zego_process_config(int sampleRate, int channel) {
         _zLoggedFirstOut = YES;
         rb_flog(@"inline：开始出变声后的声音（恒定延迟 %.0fms）", _zDelay / 48.0);
       }
+    } else if (_zPrimed && _zRing) {
+      // v4.0.46：出声期间"只欠一部分"不再整块清零重攒。
+      // 旧行为：只要环里不够 n 个样本，就 _zPrimed=NO 并把整块按尾部衰减补零（20ms 全空），
+      // 之后还要重新攒够 _zDelay+n 才肯出声 —— 一次欠载 = 40ms 以上的空洞 + 一次淡入，
+      // 真机上一秒发生四次，这就是"杂音很多、根本听不清"的主因；而且每次重攒都会把
+      // 环顶高，触发后面的"积压排空"丢样（日志里 溢丢 165120 样本就是这么来的）。
+      // 新行为：环里有多少先播多少，缺的那几个样本用上一个样本线性淡出补上，
+      // 时间轴不倒退、_zPrimed 保持 YES；下一块到货后走 6ms 淡入接回，接缝听不出来。
+      int avail = _zCount;
+      if (avail > n) avail = n; // 理论上不会发生（够 n 个已走上一条分支），防御一下别越界写 dst
+      int r = _zRead;
+      for (int i = 0; i < avail; i++) {
+        float v = _zRing[r];
+        if (++r == _zCap) r = 0;
+        if (v > 0.999f) v = 0.999f;
+        if (v < -0.999f) v = -0.999f;
+        dst[i] = (int16_t)(v * 32767.0f);
+      }
+      _zRead = r;
+      _zCount = 0;
+      int rest = n - avail;
+      if (rest < 0) rest = 0;
+      float tail = (avail > 0) ? ((float)dst[avail - 1] / 32767.0f) : _zPrevTail;
+      for (int i = 0; i < rest; i++) { // rest>0 才进循环，除法不会除零
+        float a = 1.0f - (float)(i + 1) / (float)rest;
+        dst[avail + i] = (int16_t)(tail * a * 32767.0f);
+      }
+      _zPrevTail = 0.0f;
+      _zUnderrun += rest;
+      _zUnderrunEvents++;
+      _zWasUnderrun = YES;
+      got = n;
     } else {
       _zUnderrun += n;
-      // 关键：起通话头几十毫秒还没攒够预缓冲，是设计内预热，不计断流。
-      // 真正在出声期间欠载才记一次事件，并且只记一次：进入重新预缓冲
-      // （_zPrimed=NO），等攒够新的 _zDelay+n 再继续，避免每 10ms 回调
-      // 重复计数、延迟线一次通话内被连加到 240ms。
-      if (_zPrimed) {
-        _zUnderrunEvents++;
-        _zPrimed = NO;
-      }
+      // 起通话头几十毫秒还没攒够预缓冲（_zPrimed=NO），是设计内预热，不计断流事件。
       _zWasUnderrun = YES;
     }
   }
@@ -1964,14 +2002,19 @@ static id rb_zego_process_config(int sampleRate, int channel) {
   } else {
     _zInRmsSm += (rms - _zInRmsSm) * 0.12;
   }
-  // 只在"确实有人在说话"时调整：低于 -46dBFS 当静音处理，免得把底噪抬成噪音
-  if (rms > 0.005) {
+  // 只在"确实有人在说话"时调整：v4.0.46 门槛从 -46dBFS 降到 -54dBFS。
+  // 真机日志里用户正常说话的 1 秒 RMS 是 -46 ~ -55dBFS，原来的 -46 门槛意味着
+  // 大部分说话块根本不参与归一，模型拿到的就是 -50dBFS 的弱信号 —— MeanVC2 在
+  // 这个电平上工作会明显发闷、气声重、可懂度掉。门槛降到 -54，让正常说话都能被抬。
+  if (rms > 0.0020) {
     double target = 0.10; // -20 dBFS
     double g = target / rms;
     if (g < 0.5) g = 0.5;
-    // 补偿上限从 8 倍(+18dB) 收到 3 倍(+9.5dB)：8 倍是拿"听得见"换"底噪一起放大"，
-    // 模型吃进抬了 18dB 的底噪，出来就是持续的电流声。
-    if (g > 3.0) g = 3.0;
+    // v4.0.46：上限 3 倍(+9.5dB) → 6 倍(+15.6dB)。
+    // 3 倍是"怕把底噪抬起来"设的，但代价是 -50dBFS 的说话只抬到 -40，模型欠电平工作，
+    // 出来的是糊的、靠输出侧 2.6 倍再放大 —— 那才是"杂音多"的听感。
+    // 门槛已按 -54dBFS 把关（低于它是停顿/底噪，不参与），抬到 6 倍是安全的。
+    if (g > 6.0) g = 6.0;
     if (_agcGain < 0.01) _agcGain = g;
     _agcGain += (g - _agcGain) * 0.12;
   }
