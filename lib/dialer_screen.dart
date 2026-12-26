@@ -30,9 +30,26 @@ class _DialerScreenState extends State<DialerScreen> {
   String _input = '';
   int _tab = 3;
 
+  /// 「最近通话」未接数（原生 Tab 右上角红点里显示的就是它）
+  int _missed = 0;
+
   @override
   void initState() {
     super.initState();
+    _refreshMissed();
+  }
+
+  Future<void> _refreshMissed() async {
+    try {
+      final List<CallRecord> list = await Globals.loadRecords();
+      if (!mounted) return;
+      final int n = list
+          .where((CallRecord r) => r.direction == 'in' && !r.answered)
+          .length;
+      if (n != _missed) setState(() => _missed = n);
+    } catch (_) {
+      // 记录读不出来就不显示红点，不影响拨号
+    }
   }
 
   void _pressKey(String digit) {
@@ -154,10 +171,25 @@ class _DialerScreenState extends State<DialerScreen> {
   Widget _fitDesignCanvas(Widget child) => child;
 
   // ================= 拨号页（严格对照 iOS 原生 Phone 图2） =================
-  // 以下尺寸按 414×896pt（iPhone XR/11）截图实测换算：
-  //   顶部主副号标签：左 18pt、距安全区顶 13pt、42×21pt
-  //   键盘：85pt 圆键，列间距 30pt，行间距 15pt，首行顶 260pt
-  //   拨出键：直径 82pt，顶 661pt；底部 TabBar：高 48pt
+  //
+  // 全部尺寸按用户原生截图（1242×2208 @3x = 414×736pt）逐像素实测换算：
+  //   号码字形顶距 body 顶 47pt，字形高 25.7pt（字号 36、tabular）
+  //   「添加号码」字形顶 92pt，字高 16.3pt（字号 22），居中系统蓝
+  //   键盘首排圆顶 173.7pt；四排圆 + 三行距合计 385pt
+  //   拨出键 82pt 圆，圆心 (206.8, 616.5)pt；删除键圆心 (321.7, 616.3)pt（同一中线）
+  //   底部分隔线 695pt → 拨出键底 657pt，留白 38pt（旧版只有 11pt，是整块偏下的病灶）
+  //
+  // 布局用「顶部固定留白 + Spacer + 底部固定留白」：号码区严格钉在顶端，
+  // 剩余高度全部给中间空隙，所以大屏空隙变大、小屏变小，键盘块永远不会顶到底。
+  static const double _numberGlyphTop = 47.0; // 号码字形顶（距 body 顶）
+  static const double _numberLineH = 36.0; // Text(height:1.0) 行高 = 字号
+  static const double _glyphInset = 5.2; // 行顶 → 数字字形顶（36pt SF Display 实测）
+  static const double _matchGap = 12.0; // 号码 Text 底 → 「添加号码」Text 顶
+  static const double _matchH = 22.0; // 「添加号码」行高
+  // 拨出键底 → 可见分隔线是 38pt，但分隔线画在 TabBar 内部约 6.7pt 处，
+  // 所以 Column 里实际留白取 31pt（旧版这里是 4pt，把键盘整块顶下去 27pt）。
+  static const double _bottomGap = 31.0;
+
   Widget _buildDialerBody() {
     return LayoutBuilder(
       builder: (BuildContext context, BoxConstraints c) {
@@ -165,130 +197,117 @@ class _DialerScreenState extends State<DialerScreen> {
         final double h = c.maxHeight;
         // 以 iPhone XR 414pt 宽为设计基准：375pt→0.906，320pt→0.773。
         final double s = (w / 414.0).clamp(0.72, 1.0);
-        final double topMargin = (13.0 * s).clamp(6.0, 13.0);
-        final double tagH = 21.0 * s;
-        final double keypadH = (85.0 * 4 + 15.0 * 3) * s;
+
+        final double keypadH =
+            (NativeDialKeypad.keySize * 4 + NativeDialKeypad.rowGap * 3) * s;
         final double gapAfterKeys = 16.0 * s;
         final double callH = 82.0 * s;
-        final double fixed = topMargin + tagH + keypadH + gapAfterKeys + callH;
-        // 小屏优先压缩号码留白区（原生 178pt），把空间还给键盘和拨出键。
-        final double inputH = math.max(
-          64.0,
-          math.min(178.0 * s, h - fixed - 4.0),
-        );
+
+        double topPad = (_numberGlyphTop - _glyphInset) * s;
+        double botPad = _bottomGap * s;
+        final double base = (_numberLineH + _matchGap + _matchH) * s +
+            keypadH +
+            gapAfterKeys +
+            callH;
+        final double free = h - base;
+        if (free < topPad + botPad + 6) {
+          // 小屏（375×667 / 320×568）：只压缩上下留白，键盘与拨出键尺寸不动
+          final double k = math.max(0.3, free / (topPad + botPad + 6));
+          topPad *= k;
+          botPad *= k;
+        }
+
         return Column(
           children: <Widget>[
-            SizedBox(height: topMargin),
-            Padding(
-              padding: EdgeInsets.symmetric(horizontal: 18 * s),
-              child: Row(children: <Widget>[_buildPortTag(s)]),
-            ),
+            SizedBox(height: topPad),
             SizedBox(
-              height: inputH,
-              child: _buildInputArea(s),
+              height: _numberLineH * s,
+              child: _buildNumberLine(s),
             ),
+            SizedBox(height: _matchGap * s),
+            SizedBox(height: _matchH * s, child: _buildMatchRow(s)),
+            const Spacer(),
             NativeDialKeypad(onTap: _pressKey, scale: s),
             SizedBox(height: gapAfterKeys),
-            SizedBox(
-              height: callH,
-              child: Stack(
-                alignment: Alignment.center,
-                children: <Widget>[
-                  // 拨出键居中（原生 82pt 圆、系统绿 #30D158、电话图标 33pt）
-                  Pressable(
-                    onTap: _call,
-                    pressedScale: 0.95,
-                    child: Container(
-                      width: 82 * s,
-                      height: 82 * s,
-                      decoration: const BoxDecoration(
-                        color: Color(0xFF30D158),
-                        shape: BoxShape.circle,
-                      ),
-                      child: Icon(CupertinoIcons.phone_fill,
-                          color: Colors.white, size: 32 * s),
-                    ),
-                  ),
-                  // 删除键贴右，与拨出键同一水平中线（原生是纯白图标，无底框）
-                  if (_input.isNotEmpty)
-                    Align(
-                      alignment: Alignment.centerRight,
-                      child: Padding(
-                        padding: EdgeInsets.only(right: 26 * s),
-                        child: Pressable(
-                          onTap: _backspace,
-                          pressedScale: 0.93,
-                          child: Icon(
-                            CupertinoIcons.delete_left,
-                            color: Colors.black,
-                            size: 28 * s,
-                          ),
-                        ),
-                      ),
-                    ),
-                ],
-              ),
-            ),
-            const SizedBox(height: 4),
+            SizedBox(height: callH, child: _buildCallRow(s)),
+            SizedBox(height: botPad),
           ],
         );
       },
     );
   }
 
-  /// 号码显示区：空态就是原生那一整块 178pt 留白（小屏会按可用高度压缩）；
-  /// 有输入时号码居中显示，下面保留联系人联想行。
-  Widget _buildInputArea(double s) {
-    return Column(
-      mainAxisAlignment: MainAxisAlignment.center,
-      children: <Widget>[
-        if (_input.isNotEmpty)
-          Pressable(
-            haptic: false,
-            onLongPress: _clearAll,
-            child: ConstrainedBox(
-              constraints: BoxConstraints(maxWidth: 366 * s),
-              child: FittedBox(
-                fit: BoxFit.scaleDown,
-                child: Text(
-                  _input,
-                  maxLines: 1,
-                  style: TextStyle(
-                    color: Colors.black,
-                    fontFamily: AppFonts.displayFamily,
-                    fontSize: 40 * s,
-                    fontWeight: FontWeight.w300,
-                    letterSpacing: 1,
-                    fontFeatures: const <FontFeature>[
-                      FontFeature.tabularFigures(),
-                    ],
-                  ),
-                ),
+  /// 号码显示：按中国大陆 3-4-4 分组加空格，与原生 iOS 电话一致
+  /// （输入第 4 位就出现第一处空格：1870 → 「187 0」，11 位时「187 0123 4567」）。
+  /// 含 * / # 的 USSD 号码原生不分组，这里同样原样显示。
+  String _displayNumber() {
+    if (_input.isEmpty) return _input;
+    if (_input.contains('*') || _input.contains('#')) return _input;
+    const List<int> groups = <int>[3, 4, 4];
+    final StringBuffer b = StringBuffer();
+    int i = 0;
+    int g = 0;
+    while (i < _input.length) {
+      final int take = g < groups.length ? groups[g] : 4;
+      if (i > 0) b.write(' ');
+      final int end = math.min(i + take, _input.length);
+      b.write(_input.substring(i, end));
+      i = end;
+      g++;
+    }
+    return b.toString();
+  }
+
+  /// 号码行：顶部固定 47pt 起排（原生实测），字号 36、tabular、w300，
+  /// 数字宽了会自动缩，不换行、不加字距。
+  Widget _buildNumberLine(double s) {
+    if (_input.isEmpty) return const SizedBox.shrink();
+    return Center(
+      child: Pressable(
+        haptic: false,
+        onLongPress: _clearAll,
+        child: ConstrainedBox(
+          constraints: BoxConstraints(maxWidth: 366 * s),
+          child: FittedBox(
+            fit: BoxFit.scaleDown,
+            child: Text(
+              _displayNumber(),
+              maxLines: 1,
+              style: TextStyle(
+                color: Colors.black,
+                fontFamily: AppFonts.displayFamily,
+                // 原图号码字形高 78px = 26pt；SF Display 数字高 0.714em → 字号 36pt。
+                // （40pt 会渲出 87px，比原图大 11.5%）
+                fontSize: _numberLineH * s,
+                fontWeight: FontWeight.w300,
+                // 原图组内 8→7 间隙 11px≈3.7pt，就是 tabular 自带侧边距，不能再加字距。
+                letterSpacing: 0,
+                height: 1.0,
+                fontFeatures: const <FontFeature>[
+                  FontFeature.tabularFigures(),
+                ],
               ),
             ),
           ),
-        if (_input.isNotEmpty) SizedBox(height: 8 * s),
-        if (_input.isNotEmpty)
-          SizedBox(height: 30 * s, child: _buildMatchRow(s)),
-      ],
+        ),
+      ),
     );
   }
 
-  Widget _buildPortTag(double s) {
-    return Container(
-      height: 21 * s,
-      padding: EdgeInsets.symmetric(horizontal: 5 * s),
-      alignment: Alignment.center,
-      decoration: BoxDecoration(
-        color: _blue,
-        borderRadius: BorderRadius.circular(5 * s),
-      ),
+  /// 号码联想行：与原生一致，居中一行系统蓝「添加号码」（字号 22，字高 16.3pt）。
+  /// 旧版是左对齐「灰人像 + 灰号码」，原图没有这个形态。
+  Widget _buildMatchRow(double s) {
+    if (_input.isEmpty) return const SizedBox.shrink();
+    return Center(
       child: Text(
-        Globals.currentPort,
+        '添加号码',
+        maxLines: 1,
         style: TextStyle(
-          color: Colors.white,
-          fontSize: 16 * s,
-          fontWeight: FontWeight.w600,
+          color: _blue,
+          fontFamily: AppFonts.family,
+          fontFamilyFallback: AppFonts.fallback,
+          fontSize: 22 * s,
+          fontWeight: FontWeight.w400,
           height: 1.0,
           letterSpacing: 0,
         ),
@@ -296,34 +315,48 @@ class _DialerScreenState extends State<DialerScreen> {
     );
   }
 
-  /// 号码联想行（无通讯录数据时显示号码预览，保持图2布局）
-  Widget _buildMatchRow(double s) {
-    if (_input.isEmpty) return const SizedBox.shrink();
-    return Padding(
-      padding: EdgeInsets.symmetric(horizontal: 22 * s),
-      child: Row(
-        children: <Widget>[
-          Container(
-            width: 30 * s,
-            height: 30 * s,
-            decoration: const BoxDecoration(
-              color: Color(0xFFE5E5EA),
-              shape: BoxShape.circle,
+  /// 拨出键行：绿色 82pt 圆居中；删除键与它同一水平中线，
+  /// 圆心横向对齐键盘第三列（原生 321.7pt / 414pt）。
+  Widget _buildCallRow(double s) {
+    const double delW = 31.0;
+    const double delH = 22.0;
+    const double delCx = 321.7;
+    return LayoutBuilder(
+      builder: (BuildContext context, BoxConstraints c) {
+        final double cx = (delCx / 414.0) * c.maxWidth;
+        return Stack(
+          alignment: Alignment.center,
+          children: <Widget>[
+            Pressable(
+              onTap: _call,
+              pressedScale: 0.95,
+              child: Container(
+                width: 82 * s,
+                height: 82 * s,
+                decoration: const BoxDecoration(
+                  color: Color(0xFF30D158),
+                  shape: BoxShape.circle,
+                ),
+                child: Icon(CupertinoIcons.phone_fill,
+                    color: Colors.white, size: 32 * s),
+              ),
             ),
-            child: Icon(CupertinoIcons.person_crop_circle,
-                color: const Color(0xFF8A8A8E), size: 18 * s),
-          ),
-          SizedBox(width: 8 * s),
-          Expanded(
-            child: Text(
-              _input,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(color: const Color(0xFF8A8A8E), fontSize: 14 * s),
-            ),
-          ),
-        ],
-      ),
+            if (_input.isNotEmpty)
+              Positioned(
+                left: cx - delW * s / 2,
+                top: (82 * s - delH * s) / 2,
+                child: Pressable(
+                  onTap: _backspace,
+                  pressedScale: 0.93,
+                  child: CustomPaint(
+                    size: Size(delW * s, delH * s),
+                    painter: const _DeleteKeyPainter(),
+                  ),
+                ),
+              ),
+          ],
+        );
+      },
     );
   }
 
@@ -341,8 +374,10 @@ class _DialerScreenState extends State<DialerScreen> {
       child: Row(
         children: <Widget>[
           _navItem(0, CupertinoIcons.star_fill, 27.5, '个人收藏'),
-          _navItem(1, CupertinoIcons.clock_fill, 27, '最近通话'),
-          _navItem(2, CupertinoIcons.person_crop_circle_fill, 27, '通讯录'),
+          _navItem(1, CupertinoIcons.clock_fill, 27, '最近通话',
+              badge: _missed),
+          // 原生「通讯录」是双人像，不是单人圆头像
+          _navItem(2, CupertinoIcons.person_2_fill, 31, '通讯录'),
           _navItem(3, CupertinoIcons.circle_grid_3x3_fill, 28.5, '拨号键盘'),
           _navItem(4, null, 0, '语音留言'),
         ],
@@ -350,10 +385,11 @@ class _DialerScreenState extends State<DialerScreen> {
     );
   }
 
-  Widget _navItem(int index, IconData? icon, double iconSize, String label) {
+  Widget _navItem(int index, IconData? icon, double iconSize, String label,
+      {int badge = 0}) {
     final bool active = _tab == index;
     final Color color = active ? _blue : _grey;
-    final Widget iconWidget = icon != null
+    Widget iconWidget = icon != null
         ? Transform.translate(
             // 「拨号键盘」三点图标在原生里略靠上一点
             offset: Offset(0, index == 3 ? -0.75 : 0),
@@ -367,9 +403,46 @@ class _DialerScreenState extends State<DialerScreen> {
               child: CustomPaint(painter: _VoicemailIconPainter(color)),
             ),
           );
+    if (badge > 0) {
+      // 原生未接红点：直径 18pt，压在图标的右上角外侧
+      iconWidget = Stack(
+        clipBehavior: Clip.none,
+        children: <Widget>[
+          iconWidget,
+          Positioned(
+            right: -11,
+            top: 0,
+            child: Container(
+              constraints: const BoxConstraints(minWidth: 18, minHeight: 18),
+              padding: const EdgeInsets.symmetric(horizontal: 5),
+              alignment: Alignment.center,
+              decoration: BoxDecoration(
+                color: const Color(0xFFFF3B30),
+                borderRadius: BorderRadius.circular(9),
+              ),
+              child: Text(
+                '$badge',
+                style: const TextStyle(
+                  color: Colors.white,
+                  fontFamily: AppFonts.family,
+                  fontSize: 12,
+                  fontWeight: FontWeight.w600,
+                  height: 1.0,
+                  letterSpacing: 0,
+                ),
+              ),
+            ),
+          ),
+        ],
+      );
+    }
     return Expanded(
       child: Pressable(
-        onTap: () => setState(() => _tab = index),
+        onTap: () => setState(() {
+          _tab = index;
+          // 进「最近通话」即视为已读，红点消失，与原生一致
+          if (index == 1) _missed = 0;
+        }),
         pressedScale: 0.92,
         child: Column(
           mainAxisSize: MainAxisSize.min,
@@ -394,6 +467,43 @@ class _DialerScreenState extends State<DialerScreen> {
       ),
     );
   }
+}
+
+/// 原生 iOS 删除键：左侧尖角 + 右侧圆角矩形的浅灰实心块，中间黑色 ✕。
+/// 实测 31×22pt，灰底 #EBEBED，✕ 笔画约 2pt、半边长 5.5pt。
+class _DeleteKeyPainter extends CustomPainter {
+  const _DeleteKeyPainter();
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final double w = size.width;
+    final double h = size.height;
+    final double tip = w * 0.26; // 左尖角进深 8/31
+    final double r = h * 0.27; // 右侧圆角 6/22
+    final Path p = Path()
+      ..moveTo(tip, 0)
+      ..lineTo(w - r, 0)
+      ..quadraticBezierTo(w, 0, w, r)
+      ..lineTo(w, h - r)
+      ..quadraticBezierTo(w, h, w - r, h)
+      ..lineTo(tip, h)
+      ..lineTo(0, h / 2)
+      ..close();
+    canvas.drawPath(p, Paint()..color = const Color(0xFFEBEBED));
+
+    final Paint stroke = Paint()
+      ..color = Colors.black
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = h * 0.095
+      ..strokeCap = StrokeCap.round;
+    final Offset mid = Offset(tip + (w - tip) / 2 + w * 0.015, h / 2);
+    final double e = w * 0.177;
+    canvas.drawLine(mid + Offset(-e, -e), mid + Offset(e, e), stroke);
+    canvas.drawLine(mid + Offset(e, -e), mid + Offset(-e, e), stroke);
+  }
+
+  @override
+  bool shouldRepaint(covariant _DeleteKeyPainter oldDelegate) => false;
 }
 
 /// 原生「语音留言」图标：两个圆环 + 底部水平连线
