@@ -148,7 +148,8 @@ class NativeDialKeypad extends StatelessWidget {
   static const TextStyle _digitStyle = TextStyle(
     color: Colors.black,
     fontFamily: AppFonts.displayFamily,
-    fontSize: 39,
+    // 原生数字字形高 28.67pt（= 0.714em × 40pt），39 会矮 0.7pt
+    fontSize: 40,
     fontWeight: FontWeight.w500,
     height: 1.0,
     letterSpacing: 0,
@@ -214,25 +215,25 @@ class NativeDialKeypad extends StatelessWidget {
               // 不是整体居中；字母/「+」统一在数字下方。
               if (!isSymbol)
                 Positioned(
-                  top: 16.2 * k,
+                  top: 15.1 * k,
                   left: 0,
                   right: 0,
                   child: Text(
                     key.digit,
                     textAlign: TextAlign.center,
-                    style: _digitStyle.copyWith(fontSize: 39 * k),
+                    style: _digitStyle.copyWith(fontSize: 40 * k),
                   ),
                 ),
               if (key.letters.isNotEmpty)
                 Positioned(
                   // 0 下面的「+」原生比字母更大、位置也略高一点
-                  top: (key.letters == '+' ? 51.3 : 54.7) * k,
+                  top: (key.letters == '+' ? 51.0 : 54.4) * k,
                   left: 0,
                   right: 0,
                   // Flutter 的 letterSpacing 会多算最后一个字后的间距，
                   // 居中时整体偏左半个字距，这里补回来，和原生视觉中心一致。
                   child: Transform.translate(
-                    offset: Offset((key.letters == '+' ? 1.0 : 2.0) * k, 0),
+                    offset: Offset((key.letters == '+' ? 0.6 : 1.2) * k, 0),
                     child: Text(
                       key.letters,
                       textAlign: TextAlign.center,

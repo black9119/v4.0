@@ -265,7 +265,8 @@ class _DialerScreenState extends State<DialerScreen> {
                 // 原图号码字形高 78px = 26pt；SF Display 数字高 0.714em → 字号 36pt。
                 // （40pt 会渲出 87px，比原图大 11.5%）
                 fontSize: _numberLineH * s,
-                fontWeight: FontWeight.w300,
+                // 原生是 SF Display Regular（真机上 w300 会落到 Light，比原生窄 1pt）
+                fontWeight: FontWeight.w400,
                 // iOS 对 36pt 的 SF Display 会自动加约 -0.6pt/字 的 tracking，
                 // Flutter 不会自动应用，这里显式补上，否则整串会宽 3pt（88 vs 85）。
                 letterSpacing: -0.6,
@@ -288,14 +289,18 @@ class _DialerScreenState extends State<DialerScreen> {
   Widget _buildMatchRow(double s) {
     if (_input.isEmpty) return const SizedBox.shrink();
     return Center(
-      child: Image.asset(
-        key: const ValueKey<String>('addNumber'),
-        'assets/ui/text/add_number.png',
-        width: 70.67 * s,
-        height: 14.67 * s,
-        color: _blue,
-        colorBlendMode: BlendMode.srcIn,
-        filterQuality: FilterQuality.high,
+      child: Transform.translate(
+        // 位图裁到字形外沿上下各 1px，Center 落下来比原生低 0.5pt，补回去
+        offset: Offset(0, 0.5 * s),
+        child: Image.asset(
+          key: const ValueKey<String>('addNumber'),
+          'assets/ui/text/add_number.png',
+          width: 72 * s,
+          height: 18 * s,
+          color: _blue,
+          colorBlendMode: BlendMode.srcIn,
+          filterQuality: FilterQuality.high,
+        ),
       ),
     );
   }
