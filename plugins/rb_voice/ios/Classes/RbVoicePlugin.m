@@ -29,12 +29,20 @@
 /// 26 秒断流 110 次（约 4 次/秒），延迟被一档一档顶到 80ms 仍在断 —— 说明抖动峰值
 /// 已经超过 80ms，60ms 的垫子必然周期性抽干。120ms 能把常态抖动整段吃掉，
 /// 代价是单向多 60ms，换"听得清"。
+/// v4.0.48：抬到 150ms，并且改成"生产端节流"而不是"超了就丢样"（见 drainEngine 的
+/// RB_PACE_* 逻辑与 popInlineOutput 的事故兜底）。
 #define RB_MEANVC2_MAX_DELAY 11520
 /// v4.0.26：预缓冲基准 40ms → 60ms。
 /// v4.0.46：60ms → 120ms（5760 样本 @48k）。真机数据显示 A12 上推理抖动峰值远超 60ms，
 /// 60ms 垫子会周期性抽干，每抽干一次就是 20ms 空洞 + 淡入，一秒钟四次，听感就是
 /// "杂音多、听不清"。宁可直接垫厚，不要让它在通话里反复自己加。
-#define RB_MEANVC2_BASE_DELAY 5760
+/// v4.0.48：120ms → 150ms（7200 样本 @48k）。XR 日志（10:21 那通，18.2 秒）实测：
+/// 单块 p99=28ms、最大 53ms、首块 208~221ms，120ms 垫子在抖动峰值上仍会被抽干，
+/// 18 秒里欠载 369 次（20 次/秒）。150ms = 最坏单块 53ms + 一帧 20ms + 余量。
+#define RB_MEANVC2_BASE_DELAY 7200
+/// v4.0.48：生产端节流。环水位一旦达到延迟线就停手，等 Zego 采集回调来取，
+/// 而不是"算多快跑多快、超出就丢样"。旧做法每秒丢 158ms 音频，那才是咔咔的根。
+#define RB_EMERGENCY_BACKLOG 19200
 
 // ---------------- 落盘日志（闪退后还能捞回来） ----------------
 // 真机闪退时 syslog 常常来不及抓，所以同时写一份到沙盒
@@ -231,6 +239,15 @@ static int rb_perm_int(void) {
   int _zDelayBase;       // 本路由下的目标延迟（自适应加长前的基准），降回来用
   int _zTrimPending;     // 延迟线回落后待从环形缓冲头部真实丢掉的样本数（否则只是改了变量，实际延迟不降）
   int _zOverflowDrops;   // 推理恢复后输出快于实时，环形缓冲积压超过延迟线目标而被丢掉的样本数（诊断）
+  // v4.0.48：咔咔根治。真机日志（XR 10:21 那通）里断流 20 次/秒、溢丢 158ms/秒，
+  // 两者都是"用丢样/补零来压延迟"的直接产物。新增节流计数与可变淡入长度。
+  int _zFadeLen;         // 下一次接缝的淡入样本数（288=6ms 常态 / 96=2ms 微洞 / 480=10ms 事故）
+  int _zMicroGaps;       // 环里只差几个样本的小洞数（不记事件、只做 2ms 微淡化）
+  int _zPaceSleeps;      // 生产端为等消费而主动让出 CPU 的次数（节流生效证据）
+  // v4.0.48：入口速率观测。真机日志里回调 113~116 次/秒 × 480 帧 = 54~55.6k 样本/秒，
+  // 比 48k 高 13~16%，和每秒被丢掉的 158ms 几乎一致——很可能是两条时钟不一致造成的
+  // "无谓丢样"。这条计数只做观测，够判定后才敢上入口重采样。
+  long long _zInSamples;   // 本通累计收到的采集样本数
   double _zLastUnderrunAt; // 最近一次真断流的时刻（秒），15 秒无断流就回落
   double _zLastRaiseAt;    // v4.0.46：最近一次"加长延迟线"的时刻（秒），加长限速 1 秒一档
   // v4.0.43：content 位置表只有 (1,5000,256)，跑到 3.3 分钟必然切空 →
@@ -1199,13 +1216,13 @@ static id rb_zego_process_config(int sampleRate, int channel) {
 }
 
 /// 按回调采样率/路由重设恒定延迟：
-///   有线 48k  → 120ms（实测 A12 上推理抖动峰值超过 80ms，60ms 必然周期性断流）
-///   蓝牙 HFP  → 120ms（同样由基准起步，真抖再由断流自适应一档一档加）
+///   有线 48k  → 150ms（v4.0.48；实测 A12 单块 p99=28ms、最大 53ms、首块 208~221ms）
+///   蓝牙 HFP  → 150ms（同样由基准起步，真抖再由断流自适应一档一档加）
 /// v33：蓝牙那档从 90ms 降到 60ms。真机日志里蓝牙场景下并没有出现"必须垫 90ms
 /// 才不断流"的证据，90ms 是拍脑袋给的；现在断流会自适应 +20ms 一档往上加，
 /// 所以基准给低一档更合适——垫子不够它自己会长，垫多了没人替它收。
 - (void)applyInlineDelayForRate:(int)sr bluetooth:(BOOL)bt {
-  int delay = RB_MEANVC2_BASE_DELAY; // 120ms @48k（v4.0.46 起）；蓝牙同样靠自适应按需加长
+  int delay = RB_MEANVC2_BASE_DELAY; // 150ms @48k（v4.0.48 起）；蓝牙同样靠自适应按需加长
   _zDelayBase = delay;
   @synchronized(self) {
     _zTrimPending = 0; // 换格式/路由时环形缓冲整体清空，未执行的回落一并作废
@@ -1276,6 +1293,10 @@ static id rb_zego_process_config(int sampleRate, int channel) {
   _zLastRaiseAt = 0;
   _zTrimPending = 0;
   _zOverflowDrops = 0;
+  _zFadeLen = 288;   // v4.0.48：默认 6ms 淡入
+  _zMicroGaps = 0;
+  _zPaceSleeps = 0;
+  _zInSamples = 0;
   // v4.0.43 新增：位置表收段/静音跳过/引擎自愈，按通清零
   _zSegmentResets = 0;
   _zSkipSilentChunks = 0;
@@ -1424,11 +1445,17 @@ static id rb_zego_process_config(int sampleRate, int channel) {
     rb_flog(@"inline：首帧 %d 帧（%.0fms）", frames, sr > 0 ? frames * 1000.0 / sr : 0.0);
   }
   _zCallbacks++;
+  _zInSamples += frames;
   if (_zCallbacks % 300 == 0) {
     // 同上：格式化字符串也是 autorelease 对象，音频线程上一样要自带池
     @autoreleasepool {
-      rb_flog(@"inline 健康 回调=%d 次 采样率=%d 断流=%d 次 延迟=%.0fms 增益=%.2f",
-              _zCallbacks, sr, _zUnderrunEvents, _zDelay / 48.0, _zOutGainSm);
+      // v4.0.48：顺带报"真实输入速率"。回调 100 次/秒 × 480 帧 = 48000 才算对齐，
+      // 高于 50000 就说明 Zego 给样本的速度快于 48k，环里多出来的只能靠丢样消化。
+      double span = CFAbsoluteTimeGetCurrent() - _teleCallStart;
+      double sps = span > 0.2 ? (double)_zInSamples / span : 0.0;
+      rb_flog(@"inline 健康 回调=%d 次 采样率=%d 输入=%.0f样/秒(%+.1f%%) 断流=%d 次 微洞=%d 次 延迟=%.0fms 增益=%.2f",
+              _zCallbacks, sr, sps, span > 0.2 ? (sps / 48000.0 - 1.0) * 100.0 : 0.0,
+              _zUnderrunEvents, _zMicroGaps, _zDelay / 48.0, _zOutGainSm);
     }
   }
   // ---- 采样率对齐 ----
@@ -1702,39 +1729,25 @@ static id rb_zego_process_config(int sampleRate, int channel) {
     // 推理稍有停顿就连着报断流，延迟线 80ms 一跳，80ms 内被顶到 240ms。
     int need = _zPrimed ? n : (_zDelay + n);
     if (_zRing && _zCount >= need) {
-      // 延迟线回落：从环头真实丢掉延迟线收掉的样本，再用淡入接上（_zWasUnderrun 分支）。
-      // 每次只丢一档 20ms（不要一口气丢多档，接缝跳变太大）；并且丢完后必须仍剩
-      // 「新延迟线 + 一帧」的余量，否则就把刚垫好的缓冲抽干，下一秒又断流再涨回去，来回抖。
-      if (_zTrimPending > 0) {
-        int drop = _zTrimPending > 960 ? 960 : _zTrimPending;
-        if (_zCount >= drop + _zDelay + n) {
+      // 延迟线回落：v4.0.48 起不再靠"从环头丢样"完成——延迟线变短后，环水位就高于
+      // 新目标，生产端节流会自动停手，消费端把多出来的垫子自然抽干，时间轴一根样本
+      // 都不用丢。这里只把待丢弃计数清零，避免它攒着以后突然丢一刀。
+      if (_zTrimPending > 0) _zTrimPending = 0;
+      // v4.0.48：正常状态下环水位由生产端节流控制在「延迟线 ±10ms」，这里不该再有机会
+      // 触发。只有真事故（积压超过延迟线 + 400ms：蓝牙切换、系统抢占让推理停了一拍、
+      // 换音色重建等）才允许丢样兜底，并且接缝用 10ms 长淡入，而不是原来的 6ms。
+      if (_zPrimed && _zCount >= _zDelay + RB_EMERGENCY_BACKLOG) {
+        int drop = _zCount - (_zDelay + n);
+        // 一次最多丢 200ms，分多次慢慢消化，别一口气砍掉一大段
+        if (drop > 9600) drop = 9600;
+        // 按整帧对齐：丢掉的必须是完整的 20ms 帧，接缝才落在帧边界上
+        drop = (drop / 960) * 960;
+        if (drop > 0) {
           _zRead = (_zRead + drop) % _zCap;
           _zCount -= drop;
-          _zTrimPending -= drop;
+          _zOverflowDrops += drop;
           _zWasUnderrun = YES;
-        }
-      }
-      // 过载恢复后的积压排空：推理变慢时 _pend 会攒到上限，恢复后工作线程以快于实时的
-      // 速度往外吐，环里积压会一路顶到 1 秒并永远留在那儿（延迟只增不减、越打越慢）。
-      // 说出声后若环里比「延迟线 + 一帧」还多出至少一帧，就从头部丢一帧并淡入接上，
-      // 让实际缓冲回到延迟线目标（与回落用同一套淡入，不会咔哒）。
-      if (_zPrimed && _zCount >= _zDelay + n + 960) {
-        // v4.0.43：先收延迟，再谈丢样。过载恢复后工作线程快于实时，环里积压顶满，
-        // 原来这里直接丢帧，听感上是"咔"；现在把延迟线压回基准一档、剩下的交给
-        // _zTrimPending 分档带淡入丢。只有延迟已在基准还积压，才走丢弃兜底。
-        if (_zDelay > _zDelayBase) {
-          _zDelay -= 960;
-          if (_zDelay < _zDelayBase) _zDelay = _zDelayBase;
-          _zTrimPending += 960;
-        } else {
-          int drop = _zCount - (_zDelay + n);
-          if (drop > 960) drop = 960;
-          if (drop > 0) {
-            _zRead = (_zRead + drop) % _zCap;
-            _zCount -= drop;
-            _zOverflowDrops += drop;
-            _zWasUnderrun = YES;
-          }
+          _zFadeLen = 480; // 10ms 长淡入，事故接缝也听不出"咔"
         }
       }
       int r = _zRead;
@@ -1748,11 +1761,10 @@ static id rb_zego_process_config(int sampleRate, int channel) {
       _zRead = r;
       _zCount -= n;
       got = n;
-      // 从断流里恢复：头 6ms 从上一个样本淡入，避免波形硬接造成的"咔哒"。
-      // 断流多、恢复得多，一串咔哒听在耳朵里就是"电流声"。
+      // 从断流里恢复：按 _zFadeLen 从上一个样本淡入（常态 6ms），避免波形硬接的"咔哒"。
       if (_zWasUnderrun) {
         _zWasUnderrun = NO;
-        int fade = n < 288 ? n : 288;
+        int fade = n < _zFadeLen ? n : _zFadeLen;
         for (int i = 0; i < fade; i++) {
           float a = (float)i / (float)fade;
           float v = _zPrevTail * (1.0f - a) + (float)dst[i] * a;
@@ -1760,6 +1772,7 @@ static id rb_zego_process_config(int sampleRate, int channel) {
           if (v < -0.999f) v = -0.999f;
           dst[i] = (int16_t)(v * 32767.0f);
         }
+        _zFadeLen = 288; // 复位常态
       }
       _zPrevTail = (float)dst[n - 1] / 32767.0f;
       _zPrimed = YES;
@@ -1790,14 +1803,33 @@ static id rb_zego_process_config(int sampleRate, int channel) {
       int rest = n - avail;
       if (rest < 0) rest = 0;
       float tail = (avail > 0) ? ((float)dst[avail - 1] / 32767.0f) : _zPrevTail;
-      for (int i = 0; i < rest; i++) { // rest>0 才进循环，除法不会除零
-        float a = 1.0f - (float)(i + 1) / (float)rest;
-        dst[avail + i] = (int16_t)(tail * a * 32767.0f);
+      if (rest > 0) {
+        if (avail == 0) {
+          // v4.0.48：环里一个样本都没有 = 真欠载（推理停摆/系统抢占）。这算事件，
+          // 并且会把延迟线自适应加长——这是"垫子确实不够"的信号，必须保留。
+          for (int i = 0; i < rest; i++) {
+            float a = 1.0f - (float)(i + 1) / (float)rest;
+            dst[avail + i] = (int16_t)(tail * a * 32767.0f);
+          }
+          _zUnderrun += rest;
+          _zUnderrunEvents++;
+          _zFadeLen = 288;
+        } else {
+          // v4.0.48：只差几个样本的小洞，旧版也记一次"断流事件"并做 6ms 淡入，
+          // 一秒二十次，听感就是一串小咔。现在改成 2ms 内淡出补上、不记事件，
+          // 淡入也只用 2ms——这种洞本来就是毫秒级，用长淡化反而更明显。
+          int f = rest < 96 ? rest : 96;
+          for (int i = 0; i < f; i++) {
+            float a = 1.0f - (float)(i + 1) / (float)f;
+            dst[avail + i] = (int16_t)(tail * a * 32767.0f);
+          }
+          for (int i = f; i < rest; i++) dst[avail + i] = 0;
+          _zMicroGaps++;
+          _zFadeLen = 96;
+        }
+        _zWasUnderrun = YES;
       }
       _zPrevTail = 0.0f;
-      _zUnderrun += rest;
-      _zUnderrunEvents++;
-      _zWasUnderrun = YES;
       got = n;
     } else {
       _zUnderrun += n;
@@ -2385,7 +2417,42 @@ static id rb_zego_process_config(int sampleRate, int channel) {
 
 - (void)drainEngine {
   int guard = 0;
-  while (guard++ < 600) {
+  // v4.0.48：上限从 600 抬到 6000。节流会让这个循环主动 usleep 让出 CPU，
+  // 计数不够的话会被"睡"这个动作提前踢出，_busy 提前置 NO。
+  while (guard++ < 6000) {
+    // ---- v4.0.48 生产端节流（咔咔根治的第一条）----
+    // 旧逻辑：只要有积压就满速推理，环水位一旦超过「延迟线 + 一帧」就从环头丢样
+    // （遥测里的"溢丢"）。XR 日志实测每秒丢 158ms，即时间轴每秒被砍 15~20 刀，
+    // 每刀一个淡入接缝 —— A 端听到的就是咔咔。
+    // 新逻辑：环水位到延迟线就停手，睡 1ms 再看。推理快于实时本来是好事，
+    // 现在这份"快"变成让出 CPU（顺带降热、降 RTF 波动），而不是丢掉用户的语音。
+    if (_inline) {
+      int fill = 0;
+      int high = 0;
+      int pend = 0;
+      int engPend = 0;
+      @synchronized(self) {
+        if (!_running) {
+          _busy = NO;
+          return;
+        }
+        fill = _zCount;
+        high = _zDelay;
+        pend = _pendN;
+      }
+      if (fill > high) {
+        engPend = [self enginePending];
+        // 环已经够满，而且再没有待推理的数据：直接收工，别在这里空转。
+        // 下一帧采集回调 enqueue 时会重新把 drainEngine 拉起来。
+        if (pend <= 0 && engPend <= 0) {
+          @synchronized(self) { _busy = NO; }
+          return;
+        }
+        _zPaceSleeps++;
+        usleep(1000);
+        continue;
+      }
+    }
     float in[RB_WORK_CHUNK];
     int n = 0;
     BOOL needReset = NO;
@@ -2555,10 +2622,10 @@ static id rb_zego_process_config(int sampleRate, int channel) {
           posLeft = rb_meanvc2_pos_left(_mv2);
           [_engLock unlock];
         }
-        rb_flog(@"长通话遥测 热=%@ RTF=%.2f 单块=%.0fms 积压=%d 丢弃=%d 溢丢=%d 延迟=%.0fms(基准%.0fms) 环余量=%dms 断流=%d 段重置=%d 静跳=%d 位余=%d 已通话=%.1f分钟",
+        rb_flog(@"长通话遥测 热=%@ RTF=%.2f 单块=%.0fms 积压=%d 丢弃=%d 溢丢=%d 延迟=%.0fms(基准%.0fms) 环余量=%dms 断流=%d 微洞=%d 节流=%d 段重置=%d 静跳=%d 位余=%d 已通话=%.1f分钟",
                 th, rtfT, avgT, _pendN, _pendDropped, _zOverflowDrops, _zDelay / 48.0, baseD / 48.0,
-                ringMs, _zUnderrunEvents, _zSegmentResets, _zSkipSilentChunks,
-                posLeft, (nowT - _teleCallStart) / 60.0);
+                ringMs, _zUnderrunEvents, _zMicroGaps, _zPaceSleeps, _zSegmentResets,
+                _zSkipSilentChunks, posLeft, (nowT - _teleCallStart) / 60.0);
         _teleMsSum = 0.0;
         _teleBlocks = 0;
       }
@@ -2642,9 +2709,9 @@ static id rb_zego_process_config(int sampleRate, int channel) {
   // v33：收尾时把这一通的延迟体检结论打一行，下次真机排查直接看这句，
   // 不用再从几百行 RTF 里算。断流次数多 = 垫子不够；一直在 base+40ms = 抖动长。
   if (_zCallbacks > 0) {
-    rb_flog(@"inline 收尾 回调=%d 次 最终延迟=%.0fms（基准 %.0fms）断流=%d 次 输出增益=%.2f",
+    rb_flog(@"inline 收尾 回调=%d 次 最终延迟=%.0fms（基准 %.0fms）断流=%d 次 微洞=%d 次 节流=%d 次 溢丢=%d 样本 输出增益=%.2f",
             _zCallbacks, _zDelay / 48.0, _zDelayBase / 48.0, _zUnderrunEvents,
-            _zOutGainSm);
+            _zMicroGaps, _zPaceSleeps, _zOverflowDrops, _zOutGainSm);
   }
   if (_inline) {
     // 顺序很重要：先把闸门关掉（回调进来会立刻 return），再去撤销 SDK 回调，
