@@ -26,8 +26,8 @@ class PhoneAttribution {
   };
 
   static const Map<String, String> _specialNumbers = <String, String>{
-    '10086': '中国移动客服热线',
-    '10010': '中国联通客服热线',
+    '10086': '未知',
+    '10010': '未知',
     '10000': '中国电信客服热线',
     '10001': '中国电信客服热线',
     '10085': '中国移动外呼热线',
@@ -133,6 +133,34 @@ class PhoneAttribution {
   };
 
   /// 是否本次需求中的 10086 / 10010 特服语音。
+  /// 区号 → 省（原生归属地显示「省 市」）。先按 4 位、再按 3 位匹配。
+  static const Map<String, String> _provinceByArea = <String, String>{
+    '0891': '西藏', '0898': '海南', '0591': '福建', '0592': '福建',
+    '0593': '福建', '0594': '福建', '0595': '福建', '0596': '福建',
+    '0597': '福建', '0598': '福建', '0599': '福建',
+    '010': '北京', '021': '上海', '022': '天津', '023': '重庆',
+    '024': '辽宁', '025': '江苏', '027': '湖北', '028': '四川', '029': '陕西',
+    '031': '河北', '033': '河北', '034': '山西', '035': '山西',
+    '037': '河南', '039': '河南', '041': '辽宁', '042': '辽宁',
+    '043': '吉林', '045': '黑龙江', '046': '黑龙江', '047': '内蒙古',
+    '048': '内蒙古', '051': '江苏', '052': '江苏', '053': '山东',
+    '054': '山东', '055': '安徽', '056': '安徽', '057': '浙江',
+    '058': '浙江', '070': '江西', '071': '湖北', '072': '湖北',
+    '073': '湖南', '074': '湖南', '075': '广东', '076': '广东',
+    '077': '广西', '078': '广西', '079': '江西', '081': '四川',
+    '082': '四川', '083': '四川', '085': '贵州', '087': '云南',
+    '088': '云南', '089': '海南', '090': '新疆', '091': '陕西',
+    '093': '甘肃', '094': '甘肃', '095': '宁夏', '097': '青海',
+    '099': '新疆',
+  };
+
+  static String _provinceOfArea(String area) {
+    final String? p4 = _provinceByArea[area];
+    if (p4 != null) return p4;
+    if (area.length >= 3) return _provinceByArea[area.substring(0, 3)] ?? '';
+    return '';
+  }
+
   static bool isHotline(String input) {
     final String n = _digits(input);
     return n == '10086' || n == '10010';
@@ -152,17 +180,23 @@ class PhoneAttribution {
         final Uint8List? db = _db;
         if (db != null) {
           final String? found = _lookupMobile(db, number.substring(0, 7));
-          if (found != null && found.isNotEmpty) return found;
+          if (found != null && found.isNotEmpty) {
+            // 原生只显示「省 市」，不带运营商
+            return found.split(' · ').first;
+          }
         }
       } catch (_) {}
-      return '中国大陆手机号';
+      return '中国大陆';
     }
 
     if (number.startsWith('0')) {
       for (final int len in <int>[4, 3]) {
         if (number.length > len) {
           final String city = _areaCodes[number.substring(0, len)] ?? '';
-          if (city.isNotEmpty) return '座机 · $city';
+          if (city.isNotEmpty) {
+            final String prov = _provinceOfArea(number.substring(0, len));
+            return prov.isEmpty ? city : '$prov $city';
+          }
         }
       }
       return '座机';

@@ -21,7 +21,8 @@ void main() {
     await tester.pumpAndSettle();
     return <String, Rect>{
       'number': tester.getRect(find.text('187 0')),
-      'addNumber': tester.getRect(find.text('添加号码')),
+      // 「添加号码」已是原生字形位图（固定文案），按 key 取
+      'addNumber': tester.getRect(find.byKey(const ValueKey<String>('addNumber'))),
       'key1': tester.getRect(find.text('1').first),
       'key0': tester.getRect(find.text('0').first),
     };

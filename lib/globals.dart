@@ -589,6 +589,7 @@ class Globals {
       ];
       return week[dt.weekday - 1];
     }
-    return '${two(dt.month)}/${two(dt.day)}';
+    // 原生超过一周显示 2026/11/7（不补零、带年份）
+    return '${dt.year}/${dt.month}/${dt.day}';
   }
 }

@@ -4,12 +4,20 @@ import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_slidable/flutter_slidable.dart';
 
-import 'app_fonts.dart';
 import 'globals.dart';
 import 'ios_ui.dart';
+import 'phone_attribution.dart';
 import 'pressable.dart';
 
-/// 最近通话（对齐 iOS 原生 Phone「最近通话」界面）
+/// 最近通话（严格对齐用户提供的 iOS 12 原生 Phone「最近通话」截图）
+///
+/// 全部尺寸按 1242×2208 @3x = 414×736pt 逐像素实测，坐标以 body 顶（状态栏下）为 0：
+///   分段控件 152.33×29，居中，y 7.33–36.33；「编辑」右缘 393.67、17pt 蓝
+///   大标题「最近通话」34pt Bold，字形顶 52、左 21.67
+///   列表顶线 96（全宽），行高 60.33，行内分隔线在行顶、左缩进 33.67
+///   号码 17pt（左 34.67）、归属地 15pt 灰、时间 15pt 灰（右缘 360）、
+///   ⓘ 21.5pt 蓝（右缘 393.67）；拨出/来电方向箭头 11.67pt（x 11–22.67）
+///   原生这一页没有搜索框、没有头像、没有「主号」标签，全部去掉。
 class RecordsScreen extends StatelessWidget {
   const RecordsScreen({super.key});
 
@@ -33,17 +41,24 @@ class _RecentCallsViewState extends State<RecentCallsView> {
   static const Color _blue = IosTheme.blue;
   static const Color _grey = IosTheme.grey;
   static const Color _red = IosTheme.red;
-  static const Color _separator = Color(0xFFE5E5EA);
-  static const Color _badgeBg = Color(0xFFE5E5EA);
+  static const Color _separator = Color(0xFFC6C6C8);
 
-  // 原生实测（414×896pt）
-  static const double _rowHeight = 69.5;
-  static const double _avatarSize = 45;
+  // ---- 原生实测几何（414×736pt）----
+  static const double _segW = 152.33;
+  static const double _segH = 29.0;
+  static const double _segTop = 7.33;
+  static const double _sidePad = 20.33;
+  static const double _titleLeft = 21.67;
+  static const double _titleTop = 50.4; // 34pt 行框顶（字形顶 52）
+  static const double _listTop = 96.0;
+  static const double _rowH = 60.33;
+  static const double _arrowLeft = 11.0;
+  static const double _arrowW = 11.67;
+  static const double _sepInset = 33.67;
 
   List<CallRecord> _records = <CallRecord>[];
   int _filter = 0; // 0 所有通话 / 1 未接来电
-  String _keyword = '';
-  final TextEditingController _searchController = TextEditingController();
+  final Map<String, String> _attr = <String, String>{};
   Timer? _refreshTimer;
 
   @override
@@ -59,7 +74,6 @@ class _RecentCallsViewState extends State<RecentCallsView> {
   @override
   void dispose() {
     _refreshTimer?.cancel();
-    _searchController.dispose();
     super.dispose();
   }
 
@@ -72,146 +86,163 @@ class _RecentCallsViewState extends State<RecentCallsView> {
   List<CallRecord> get _visible {
     return _records.where((CallRecord r) {
       if (_filter == 1 && r.answered) return false;
-      if (_keyword.isNotEmpty && !r.number.contains(_keyword)) return false;
       return true;
     }).toList();
+  }
+
+  /// 归属地异步查询，结果进缓存；未回来之前显示空串（不留占位灰条）。
+  String _attrOf(String number) {
+    final String? v = _attr[number];
+    if (v != null) return v;
+    _attr[number] = '';
+    PhoneAttribution.lookup(number).then((String s) {
+      if (mounted) setState(() => _attr[number] = s);
+    });
+    return '';
+  }
+
+  /// 11 位手机号按原生 3-4-4 分组；其它（固话、特服号）原样显示。
+  String _groupNumber(String raw) {
+    final String d = raw.replaceAll(RegExp(r'[^0-9]'), '');
+    if (d.length == 11 && d.startsWith('1') && d == raw) {
+      return '${d.substring(0, 3)} ${d.substring(3, 7)} ${d.substring(7)}';
+    }
+    return raw;
   }
 
   @override
   Widget build(BuildContext context) {
     return Stack(
       children: <Widget>[
-        // 「编辑」：左 20pt，17pt 蓝字
+        // 「编辑」：右侧，与分段控件同一中线
         Positioned(
-          left: 20,
-          top: 6,
-          height: 32,
-          child: Center(
-            child: Pressable(
-              haptic: false,
-              onTap: () {},
-              child: const Text('编辑', style: IosTheme.navBlue),
+          right: _sidePad,
+          top: _segTop + 5.8,
+          height: _segH,
+          child: Pressable(
+            haptic: false,
+            onTap: () {},
+            child: const Text(
+              '编辑',
+              style: TextStyle(
+                color: _blue,
+                fontFamily: '.SF UI Text',
+                fontFamilyFallback: <String>['PingFang SC'],
+                fontSize: 17,
+                fontWeight: FontWeight.w400,
+                height: 1.0,
+                letterSpacing: 0,
+              ),
             ),
           ),
         ),
 
-        // 居中分段控件：151.5×31.5pt，外底 #1C1C1E，选中块 #5B5A5F
+        // 居中分段控件（iOS 12 样式：选中蓝底白字 + 白底蓝字，整体 1pt 蓝边）
         Positioned(
-          top: 6,
+          top: _segTop,
           left: 0,
           right: 0,
-          height: 31.5,
+          height: _segH,
           child: Center(child: _buildSegmented()),
         ),
 
-        // 大标题「最近通话」34pt Bold
+        // 大标题 34pt Bold
         const Positioned(
-          left: 20,
-          top: 46,
-          child: Text('最近通话', style: IosTheme.largeTitle),
-        ),
-
-        // 搜索框 374×36，y=145
-        Positioned(
-          left: 20,
-          right: 20,
-          top: 97,
-          height: 36,
-          child: IosSearchBar(
-            controller: _searchController,
-            onChanged: (String v) => setState(() => _keyword = v),
+          left: _titleLeft,
+          top: _titleTop,
+          child: Text(
+            '最近通话',
+            style: TextStyle(
+              color: Colors.black,
+              fontFamily: '.SF UI Display',
+              fontFamilyFallback: <String>['PingFang SC'],
+              fontSize: 34,
+              fontWeight: FontWeight.w700,
+              height: 1.0,
+              letterSpacing: 0.4,
+            ),
           ),
         ),
 
-        // 列表：首行从 y=180.5 开始，行高 69.5pt
+        // 列表：顶线全宽，行高 60.33，行内顶线左缩进 33.67
         Positioned(
           left: 0,
           right: 0,
-          top: 132.5,
+          top: _listTop,
           bottom: 0,
-          child: _visible.isEmpty
-              ? const Center(
-                  child: Text(
-                    '暂无通话记录',
-                    style: TextStyle(
-                      color: IosTheme.dimGrey,
-                      fontFamily: AppFonts.family,
-                      fontFamilyFallback: AppFonts.fallback,
-                      fontSize: 20,
-                      fontWeight: FontWeight.w400,
-                      height: 1.0,
-                    ),
-                  ),
-                )
-              : ListView.builder(
-                  padding: EdgeInsets.zero,
-                  itemExtent: _rowHeight,
-                  itemCount: _visible.length,
-                  itemBuilder: (BuildContext context, int index) {
-                    return _buildRow(_visible[index]);
-                  },
-                ),
+          child: Column(
+            children: <Widget>[
+              Container(height: 0.5, color: _separator),
+              Expanded(
+                child: _visible.isEmpty
+                    ? const Center(
+                        child: Text(
+                          '暂无通话记录',
+                          style: TextStyle(
+                            color: _grey,
+                            fontFamily: '.SF UI Text',
+                            fontFamilyFallback: <String>['PingFang SC'],
+                            fontSize: 20,
+                            height: 1.0,
+                          ),
+                        ),
+                      )
+                    : ListView.builder(
+                        padding: EdgeInsets.zero,
+                        itemExtent: _rowH,
+                        itemCount: _visible.length,
+                        itemBuilder: (BuildContext context, int index) =>
+                            _buildRow(_visible[index]),
+                      ),
+              ),
+            ],
+          ),
         ),
       ],
     );
   }
 
-  // ================= 顶部胶囊分段控件 =================
+  // ================= 分段控件 =================
   Widget _buildSegmented() {
     return Container(
-      width: 151.5,
-      height: 31.5,
-      padding: const EdgeInsets.all(2),
+      width: _segW,
+      height: _segH,
       decoration: BoxDecoration(
-        color: IosTheme.field,
-        borderRadius: BorderRadius.circular(9),
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(8.5),
+        border: Border.all(color: _blue, width: 1),
       ),
+      clipBehavior: Clip.antiAlias,
       child: Row(
         children: <Widget>[
-          _segItem('所有通话', 0),
-          _segItem('未接来电', 1),
+          _segCell('所有通话', 0),
+          _segCell('未接来电', 1),
         ],
       ),
     );
   }
 
-  Widget _segItem(String text, int value) {
+  Widget _segCell(String text, int value) {
     final bool active = _filter == value;
-    return Pressable(
-      onTap: () => setState(() => _filter = value),
-      pressedScale: 0.95,
-      child: SizedBox(
-        width: 73.75,
-        height: 27.5,
-        child: Stack(
+    return Expanded(
+      child: Pressable(
+        onTap: () => setState(() => _filter = value),
+        haptic: false,
+        child: Container(
+          color: active ? _blue : Colors.white,
           alignment: Alignment.center,
-          children: <Widget>[
-            // 原生选中块：71×27.5pt、全圆角；首段贴左、次段贴右
-            if (active)
-              Align(
-                alignment: value == 0 ? Alignment.centerLeft : Alignment.centerRight,
-                child: Container(
-                  width: 71,
-                  height: 27.5,
-                  decoration: BoxDecoration(
-                    color: Colors.white,
-                    borderRadius: BorderRadius.circular(14),
-                  ),
-                ),
-              ),
-            Text(
-              text,
-              style: TextStyle(
-                color: Colors.black,
-                fontFamily: AppFonts.family,
-                fontFamilyFallback: AppFonts.fallback,
-                fontSize: 13,
-                fontWeight: active ? FontWeight.w600 : FontWeight.w400,
-                height: 1.0,
-                letterSpacing: 0,
-              ),
+          child: Text(
+            text,
+            style: TextStyle(
+              color: active ? Colors.white : _blue,
+              fontFamily: '.SF UI Text',
+              fontFamilyFallback: <String>['PingFang SC'],
+              fontSize: 13,
+              fontWeight: FontWeight.w600,
+              height: 1.0,
+              letterSpacing: 0,
             ),
-          ],
+          ),
         ),
       ),
     );
@@ -220,11 +251,8 @@ class _RecentCallsViewState extends State<RecentCallsView> {
   // ================= 单条记录 =================
   Widget _buildRow(CallRecord record) {
     final bool missed = !record.answered;
-    final String subline = missed
-        ? '未接通'
-        : '电话 · ${Globals.formatDuration(record.duration)}';
+    final String number = _groupNumber(Globals.displayNumber(record));
 
-    // iOS 原生「最近通话」左滑删除：从右往左滑，右侧滑出红色「删除」按钮。
     return Slidable(
       key: ValueKey<String>(record.id),
       endActionPane: ActionPane(
@@ -233,14 +261,14 @@ class _RecentCallsViewState extends State<RecentCallsView> {
         children: <Widget>[
           CustomSlidableAction(
             onPressed: (BuildContext context) => _deleteRecord(record),
-            backgroundColor: const Color(0xFFFF3B30),
+            backgroundColor: _red,
             child: const Center(
               child: Text(
                 '删除',
                 style: TextStyle(
                   color: Colors.white,
-                  fontFamily: AppFonts.family,
-                  fontFamilyFallback: AppFonts.fallback,
+                  fontFamily: '.SF UI Text',
+                  fontFamilyFallback: <String>['PingFang SC'],
                   fontSize: 16,
                   fontWeight: FontWeight.w500,
                   height: 1.0,
@@ -250,124 +278,92 @@ class _RecentCallsViewState extends State<RecentCallsView> {
           ),
         ],
       ),
-      child: SizedBox(
-        height: _rowHeight,
-        child: Column(
+      child: Column(
         children: <Widget>[
+          Container(
+            height: 0.5,
+            margin: const EdgeInsets.only(left: _sepInset),
+            color: _separator,
+          ),
           Expanded(
             child: Padding(
-              padding: const EdgeInsets.only(left: 20, right: 20),
+              padding: const EdgeInsets.only(left: _arrowLeft, right: _sidePad),
               child: Row(
                 children: <Widget>[
-                  // 45pt 原生默认头像
-                  const NativeAvatar(size: _avatarSize),
-                  const SizedBox(width: 10),
-                  // 号码 + 副行（整组垂直居中）
+                  // 方向箭头占位：无论有没有箭头，号码起点都在 34.67pt
+                  SizedBox(
+                    width: _arrowW,
+                    child: missed
+                        ? null
+                        : Icon(
+                            record.direction == 'in'
+                                ? CupertinoIcons.phone_fill_arrow_down_left
+                                : CupertinoIcons.phone_fill_arrow_up_right,
+                            color: _grey,
+                            size: _arrowW,
+                          ),
+                  ),
+                  const SizedBox(width: 12),
                   Expanded(
                     child: Transform.translate(
-                      offset: const Offset(0, -0.5),
+                      offset: const Offset(0, -0.2),
                       child: Column(
-                      mainAxisAlignment: MainAxisAlignment.center,
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: <Widget>[
-                        SizedBox(
-                          height: 20,
-                          child: Align(
-                            alignment: Alignment.centerLeft,
-                            child: Text(
-                              Globals.displayNumber(record),
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(
-                                color: missed ? _red : Colors.black,
-                                fontFamily: AppFonts.family,
-                                fontFamilyFallback: AppFonts.fallback,
-                                fontSize: 16,
-                                fontWeight: FontWeight.w600,
-                                height: 1.0,
-                                letterSpacing: 0,
-                              ),
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: <Widget>[
+                          Text(
+                            number,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              color: missed ? _red : Colors.black,
+                              fontFamily: '.SF UI Text',
+                              fontFamilyFallback: <String>['PingFang SC'],
+                              fontSize: 17,
+                              fontWeight: FontWeight.w400,
+                              height: 1.0,
+                              letterSpacing: 0,
                             ),
                           ),
-                        ),
-                        const SizedBox(height: 4),
-                        SizedBox(
-                          height: 20,
-                          child: Row(
-                            children: <Widget>[
-                              // 原生：接通/拨出的记录前面带电话方向小图标（实心）；未接不显示
-                              if (!missed) ...<Widget>[
-                                SizedBox(
-                                  width: 14,
-                                  child: Center(
-                                    child: Icon(
-                                      record.direction == 'in'
-                                          ? CupertinoIcons.phone_fill_arrow_down_left
-                                          : CupertinoIcons.phone_fill_arrow_up_right,
-                                      color: _grey,
-                                      size: 12.5,
-                                    ),
-                                  ),
-                                ),
-                                const SizedBox(width: 4),
-                              ],
-                              _buildSimBadge(),
-                              const SizedBox(width: 6),
-                              Flexible(
-                                child: Text(
-                                  subline,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: const TextStyle(
-                                    color: _grey,
-                                    fontFamily: AppFonts.family,
-                                    fontFamilyFallback: AppFonts.fallback,
-                                    fontSize: 15,
-                                    fontWeight: FontWeight.w400,
-                                    height: 1.0,
-                                    letterSpacing: 0,
-                                  ),
-                                ),
-                              ),
-                            ],
+                          const SizedBox(height: 4.7),
+                          Text(
+                            _attrOf(record.number),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              color: _grey,
+                              fontFamily: '.SF UI Text',
+                              fontFamilyFallback: <String>['PingFang SC'],
+                              fontSize: 15,
+                              fontWeight: FontWeight.w400,
+                              height: 1.0,
+                              letterSpacing: 0,
+                            ),
                           ),
-                        ),
-                      ],
-                    ),
+                        ],
+                      ),
                     ),
                   ),
                   const SizedBox(width: 8),
-                  // 时间 15pt 灰
                   Text(
                     Globals.formatRecordTime(record.time),
                     style: const TextStyle(
                       color: _grey,
-                      fontFamily: AppFonts.family,
-                      fontFamilyFallback: AppFonts.fallback,
+                      fontFamily: '.SF UI Text',
+                      fontFamilyFallback: <String>['PingFang SC'],
                       fontSize: 15,
                       fontWeight: FontWeight.w400,
                       height: 1.0,
                       letterSpacing: 0,
                     ),
                   ),
-                  const SizedBox(width: 4.5),
-                  // 蓝色 ⓘ（原生 ink 21.5pt，对应 Cupertino 图标 25.5）
-                  Transform.translate(
-                    offset: const Offset(0.75, 1.75),
-                    child: const Icon(CupertinoIcons.info_circle, color: _blue, size: 25.5),
-                  ),
+                  const SizedBox(width: 12),
+                  const Icon(CupertinoIcons.info_circle, color: _blue, size: 22.5),
                 ],
               ),
             ),
           ),
-          // 分隔线：左缩进 75pt，延伸到右边缘，#323232
-          Container(
-            height: 0.5,
-            margin: const EdgeInsets.only(left: 75),
-            color: _separator,
-          ),
         ],
-      ),
       ),
     );
   }
@@ -379,30 +375,5 @@ class _RecentCallsViewState extends State<RecentCallsView> {
     setState(() {
       _records.removeWhere((CallRecord r) => r.id == record.id);
     });
-  }
-
-  /// 原生「主号/副号」小标签：灰底 #464548 + 黑字 10pt，高 13pt
-  Widget _buildSimBadge() {
-    return Container(
-      height: 13,
-      padding: const EdgeInsets.symmetric(horizontal: 2.5),
-      alignment: Alignment.center,
-      decoration: BoxDecoration(
-        color: _badgeBg,
-        borderRadius: BorderRadius.circular(3.5),
-      ),
-      child: Text(
-        Globals.currentPort,
-        style: const TextStyle(
-          color: Colors.black,
-          fontFamily: AppFonts.family,
-          fontFamilyFallback: AppFonts.fallback,
-          fontSize: 10,
-          fontWeight: FontWeight.w500,
-          height: 1.0,
-          letterSpacing: 0,
-        ),
-      ),
-    );
   }
 }
