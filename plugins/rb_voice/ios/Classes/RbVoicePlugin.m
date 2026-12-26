@@ -878,6 +878,13 @@ static int rb_perm_int(void) {
     rb_flog(@"开始装载 MeanVC2 音色 %@ ← %@", _voice, dir);
     CFAbsoluteTime _tLoad = CFAbsoluteTimeGetCurrent();
     _mv2 = rb_meanvc2_create(dir.UTF8String, _voice.UTF8String);
+    // v4.0.53：引擎重建（换音色回退重载 / 冷启动）后，新引擎回到默认 3 步、24/12 上下文，
+    // 而插件记的 _zDitSteps/_zVocCtx 可能已是降载档。这里在发布 _mv2Ready 之前把当前档位
+    // 重新下发，避免"插件以为在 2 步、引擎实际在 3 步"这种静默不一致。
+    if (_mv2) {
+      rb_meanvc2_set_steps(_mv2, _zDitSteps);
+      rb_meanvc2_set_voc_ctx(_mv2, _zVocCtx, _zVocRight);
+    }
     _mv2Ready = (_mv2 && rb_meanvc2_is_ready(_mv2)) ? YES : NO;
     const char *err = _mv2 ? rb_meanvc2_last_error(_mv2) : "alloc failed";
     rb_flog(@"MeanVC2 装载耗时 %.0fms 结果=%d err=%s",
