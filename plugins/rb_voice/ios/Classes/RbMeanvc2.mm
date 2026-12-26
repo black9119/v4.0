@@ -316,6 +316,8 @@ struct rb_meanvc2 {
   uint64_t condBase = 0;
 
   uint64_t ditIndex = 0;
+  int ditSteps = 3;        // v4.0.52：DiT 采样步数，运行时可变（3=常态，2=降载）
+                           // 换步只在块边界发生，ts 表按步数重新取，状态/cache 不受影响。
   std::vector<float> kCache, vCache;
   int cacheLen = 0;
 
@@ -847,13 +849,23 @@ static bool runDitChunk(rb_meanvc2 *c, int start, int end, int emitN) {
   }
   for (size_t i = 0; i < c->xBuf.size(); i++) c->xBuf[i] = (float)c->rng.gauss();
 
-  const float ts[4] = {1.0f, 2.0f / 3.0f, 1.0f / 3.0f, 0.0f};
+  // v4.0.52：步数运行时可变。3 步 = 1 → 2/3 → 1/3 → 0（原采样轨迹，音质基线）；
+  // 2 步 = 1 → 0.5 → 0（等距半步，热机/RTF 超实时时的降载档，单块省约 1/3 DiT 时间）。
+  int steps = c->ditSteps;
+  if (steps < 2) steps = 2;
+  if (steps > 3) steps = 3;
+  float ts[4];
+  if (steps == 3) {
+    ts[0] = 1.0f; ts[1] = 2.0f / 3.0f; ts[2] = 1.0f / 3.0f; ts[3] = 0.0f;
+  } else {
+    ts[0] = 1.0f; ts[1] = 0.5f; ts[2] = 0.0f; ts[3] = 0.0f;
+  }
   std::vector<float> cur = c->xBuf;
   std::vector<float> nextCacheK, nextCacheV;
   int nextCacheLen = c->cacheLen;
   bool haveNewCache = false;
 
-  for (int step = 0; step < kSteps; step++) {
+  for (int step = 0; step < steps; step++) {
     int64_t dX[3] = {1, L, 80};
     int64_t dT[1] = {1};
     int64_t dCond[3] = {1, L, 256};
@@ -915,7 +927,7 @@ static bool runDitChunk(rb_meanvc2 *c, int start, int end, int emitN) {
       float dt = ts[step] - ts[step + 1];
       for (size_t j = 0; j < cur.size(); j++) c->nxBuf[j] = cur[j] - dt * u[j];
       cur = c->nxBuf;
-      if (step == kSteps - 1) {
+      if (step == steps - 1) {
         int lenK = 0, lenV = 0;
         if (!extractCache(c, out[1], nextCacheK, &lenK)) goto done;
         if (!extractCache(c, out[2], nextCacheV, &lenV)) goto done;
@@ -1038,16 +1050,18 @@ rb_meanvc2 *rb_meanvc2_create(const char *modelsDir, const char *voiceId) {
   if (st) { ortErr(c, st, "CreateCpuMemoryInfo"); return c; }
 
   std::string dir = modelsDir;
-  // v4.0.51：content=1（调用频繁、单次 7~8ms）/ DiT=2 / vocoder=2（两者都是
-  // 纯前向卷积栈，能线性吃到两个核）。真机 RTF 若反而变慢，把对应数字退回 1。
+  // v4.0.52：三个会话一律单线程。XR 真机实测（同一台机、同一套模型）：
+  //   v4.0.50 单线程 单块 17ms / RTF 0.84；v4.0.51 开 2 线程 单块 21.6ms / RTF 1.12。
+  // A12 只有 2 个大核，ORT 的 2 个 intra-op 线程在 Run 之间自旋等活，把 Zego 采集
+  // 与播放线程一起挤下大核 —— 结果"并行"反而慢 25%，还让 ring 周期性见底。
   if (!ortSessionCreate(c, dir + "/content_160ms.onnx", &c->soContent, &c->sContent,
                         "load content_160ms.onnx", 1))
     return c;
   if (!ortSessionCreate(c, dir + "/dit_120ms.onnx", &c->soDit, &c->sDit,
-                        "load dit_120ms.onnx", 2))
+                        "load dit_120ms.onnx", 1))
     return c;
   if (!ortSessionCreate(c, dir + "/vocoder.onnx", &c->soVoc, &c->sVoc,
-                        "load vocoder.onnx", 2))
+                        "load vocoder.onnx", 1))
     return c;
   if (!loadSpeaker(c, modelsDir, voiceId)) return c;
 
@@ -1344,4 +1358,12 @@ const char *rb_meanvc2_last_error(rb_meanvc2 *ctx) {
   return ctx->lastErr;
 }
 
+
+// v4.0.52：降载档切换。steps 只能是 2 或 3；越界按 3 处理。
+int rb_meanvc2_set_steps(rb_meanvc2 *ctx, int steps) {
+  if (!ctx) return 3;
+  int v = (steps == 2) ? 2 : 3;
+  ctx->ditSteps = v;
+  return v;
+}
 } // extern "C"

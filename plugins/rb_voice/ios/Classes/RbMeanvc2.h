@@ -96,6 +96,9 @@ void rb_meanvc2_sections(rb_meanvc2 *ctx, double *contentMs, int *contentN,
                          int reset);
 void rb_meanvc2_reset_stats(rb_meanvc2 *ctx);
 
+/// v4.0.52：运行时切换 DiT 采样步数（2=降载档 / 3=常态）。只在块边界调用。
+int rb_meanvc2_set_steps(rb_meanvc2 *ctx, int steps);
+
 /// 最近一次错误描述（创建/推理失败时用于日志）
 const char *rb_meanvc2_last_error(rb_meanvc2 *ctx);
 

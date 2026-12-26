@@ -7,6 +7,7 @@
 #import <AVFoundation/AVFoundation.h>
 #import <Flutter/Flutter.h>
 #import <mach/mach.h>
+#import <math.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <math.h>
@@ -256,6 +257,16 @@ static int rb_perm_int(void) {
   int _zSpliceHard;      // 没条件做 15ms 淡化、只能硬砍的接缝数（诊断，应远小于 _zSpliceCross）
   double _zRtfSm;        // 平滑后的单块 RTF（引擎耗时 / 音频时长），>1 表示跑不动
   double _zSecLastAt;    // 上次打印分段耗时的时刻（秒）
+  // v4.0.52：咔咔根治第二轮。真机数据（4.0.51）：语音活跃段 RTF 1.12~1.28、断流 8.5 次/秒，
+  // 每次断流都是"洞 + 6ms 硬淡入 + 增益 1.6 倍"三连击；而静音期不推理，所以咔咔永远
+  // 和"开口说话"同时出现。下面四个变量分别对付接缝、增益、降载与遥测。
+  int _zSeamFade;          // 断流恢复的等功率交叉长度（1920=40ms；原来 288=6ms 线性）
+  double _zLastUnderrunWall; // 最近一次真断流的时刻（秒），2 秒内把输出增益压回 1.0
+  int _zDitSteps;          // 当前 DiT 采样步数（3=常态 / 2=降载档）
+  double _zLowRtfSince;    // RTF 持续低于 0.78 的起始时刻，用于恢复 3 步
+  int _zProcCalls;         // 3 秒窗口内 process 调用次数（遥测）
+  long _zProcSamples;      // 3 秒窗口内 process 处理的样本数（遥测）
+  long _zCallBlocks;       // 本通累计推理块数（用于"跑满 6 秒才允许降载"）
   // v4.0.48：入口速率观测。真机日志里回调 113~116 次/秒 × 480 帧 = 54~55.6k 样本/秒，
   // 比 48k 高 13~16%，和每秒被丢掉的 158ms 几乎一致——很可能是两条时钟不一致造成的
   // "无谓丢样"。这条计数只做观测，够判定后才敢上入口重采样。
@@ -1317,6 +1328,13 @@ static id rb_zego_process_config(int sampleRate, int channel) {
   _zSpliceHard = 0;
   _zRtfSm = 0.0;
   _zSecLastAt = 0;
+  _zSeamFade = 1920;
+  _zLastUnderrunWall = 0.0;
+  _zDitSteps = 3;
+  _zLowRtfSince = 0.0;
+  _zProcCalls = 0;
+  _zProcSamples = 0;
+  _zCallBlocks = 0;
   // v4.0.43 新增：位置表收段/静音跳过/引擎自愈，按通清零
   _zSegmentResets = 0;
   _zSkipSilentChunks = 0;
@@ -1668,6 +1686,14 @@ static id rb_zego_process_config(int sampleRate, int channel) {
     _zOutGain = _zOutGain * 0.8 + want * 0.2;
     if (_zOutGain > cap) _zOutGain = cap;
     if (_zOutGain < 0.6) _zOutGain = 0.6;
+    // v4.0.52：刚断流过的 2 秒里，输出增益先压回 1.0。断流接缝 + 模型残余底噪一旦被
+    // 1.6~3.5 倍放大，就是"咔"和"沙"同时来；先保干净，稳定 2 秒后再慢慢放开。
+    if (_zLastUnderrunWall > 0.0 &&
+        (CFAbsoluteTimeGetCurrent() - _zLastUnderrunWall) < 2.0) {
+      if (_zOutGain > 1.0) _zOutGain = 1.0;
+      if (_zOutGainSm > 1.0) _zOutGainSm += (1.0 - _zOutGainSm) * 0.004;
+    }
+
     static int sGainLog = 0;
     if (++sGainLog % 512 == 0) {
       rb_flog(@"inline 输出归一 块RMS=%.1f dBFS 目标增益=%.2f（%.1f dB）",
@@ -1770,7 +1796,8 @@ static id rb_zego_process_config(int sampleRate, int channel) {
           _zCount -= drop;
           _zOverflowDrops += drop;
           _zWasUnderrun = YES;
-          _zFadeLen = 480; // 10ms 长淡入，事故接缝也听不出"咔"
+          _zFadeLen = 480; // 10ms 长淡化，事故接缝也听不出"咔"
+          _zLastUnderrunWall = CFAbsoluteTimeGetCurrent();
         }
       }
       int r = _zRead;
@@ -1787,9 +1814,14 @@ static id rb_zego_process_config(int sampleRate, int channel) {
       // 从断流里恢复：按 _zFadeLen 从上一个样本淡入（常态 6ms），避免波形硬接的"咔哒"。
       if (_zWasUnderrun) {
         _zWasUnderrun = NO;
-        int fade = n < _zFadeLen ? n : _zFadeLen;
+        // v4.0.52：6ms 线性 → 40ms 升余弦（等功率）。线性在淡入中段斜率最大，
+        // 听感就是"噗"的一声；升余弦从 0 起步、到 1 落地，能量连续，40ms 内
+        // 完全贴进语音，断流接缝听不出来。
+        if (_zSeamFade < 96) _zSeamFade = 1920; // 防御：未走过 reset 时不至于不分淡
+        int fade = n < _zSeamFade ? n : _zSeamFade;
         for (int i = 0; i < fade; i++) {
-          float a = (float)i / (float)fade;
+          float x = (float)(i + 1) / (float)fade;
+          float a = 0.5f - 0.5f * cosf((float)3.14159265358979f * x);
           float v = _zPrevTail * (1.0f - a) + (float)dst[i] * a;
           if (v > 0.999f) v = 0.999f;
           if (v < -0.999f) v = -0.999f;
@@ -1837,6 +1869,7 @@ static id rb_zego_process_config(int sampleRate, int channel) {
           _zUnderrun += rest;
           _zUnderrunEvents++;
           _zFadeLen = 288;
+          _zLastUnderrunWall = CFAbsoluteTimeGetCurrent();
         } else {
           // v4.0.48：只差几个样本的小洞，旧版也记一次"断流事件"并做 6ms 淡入，
           // 一秒二十次，听感就是一串小咔。改成毫秒级微淡化、不记断流事件。
@@ -2039,6 +2072,7 @@ static id rb_zego_process_config(int sampleRate, int channel) {
 /// 慢速平滑（每块 5%，约 2 秒收敛），不会出抽吸感。
 - (void)normalizeForMeanvc2:(const float *)in count:(int)n out:(float *)dst {
   double sq = 0.0;
+  float pk = 0.0f;
   for (int i = 0; i < n; i++) {
     // v4.0.43：进模型前把 NaN/Inf/超幅值清掉。Zego 上一级偶发坏帧直接喂进
     // ORT，轻则一段静音，重则在 Add/MatMul 上抛错把整通打成原声。
@@ -2047,6 +2081,8 @@ static id rb_zego_process_config(int sampleRate, int channel) {
     if (v > 4.0f) v = 4.0f;
     else if (v < -4.0f) v = -4.0f;
     sq += (double)v * (double)v;
+    float av = fabsf(v);
+    if (av > pk) pk = av;
   }
   double rms = (n > 0) ? sqrt(sq / (double)n) : 0.0;
   // v32：门控用的"人到底有没有在说话"，必须取乘输入增益之前的原始电平。
@@ -2064,6 +2100,9 @@ static id rb_zego_process_config(int sampleRate, int channel) {
   // 大部分说话块根本不参与归一，模型拿到的就是 -50dBFS 的弱信号 —— MeanVC2 在
   // 这个电平上工作会明显发闷、气声重、可懂度掉。门槛降到 -54，让正常说话都能被抬。
   if (rms > 0.0020) {
+    // v4.0.52：目标电平保持 -20 dBFS 不动（v4.0.46 已证明模型在弱电平下发闷），
+    // 改成"按本块峰值收增益"：真机日志里 6 倍增益把峰值顶到满刻度，硬拍平成方波，
+    // 模型再放大就是"滋啦"。下面按峰值把增益压到 0.88 以内，平均电平不受影响。
     double target = 0.10; // -20 dBFS
     double g = target / rms;
     if (g < 0.5) g = 0.5;
@@ -2076,14 +2115,25 @@ static id rb_zego_process_config(int sampleRate, int channel) {
     _agcGain += (g - _agcGain) * 0.12;
   }
   float gg = (_agcGain > 0.01) ? (float)_agcGain : 1.0f;
+  // v4.0.52：峰值保护。只压"会顶满刻度"的块，正常说话完全不受影响。
+  if (pk > 1e-6f && pk * gg > 0.88f) {
+    gg = 0.88f / pk;
+  }
   for (int i = 0; i < n; i++) {
     float v = in[i];
     if (!isfinite(v)) v = 0.0f;
     if (v > 4.0f) v = 4.0f;
     else if (v < -4.0f) v = -4.0f;
     v *= gg;
-    if (v > 0.99f) v = 0.99f;
-    if (v < -0.99f) v = -0.99f;
+    // v4.0.52：软膝限幅（0.85 起拐、0.98 封顶）替代硬拍平。硬拍平的方波边沿会被
+    // 模型放大成"滋啦/破音"，软膝只把峰顶压圆，听不出代价。
+    float a = fabsf(v);
+    if (a > 0.85f) {
+      float t = (a - 0.85f) / 0.13f;
+      if (t > 1.0f) t = 1.0f;
+      float comp = 0.85f + 0.13f * (1.5f * t - 0.5f * t * t * t);
+      v = (v < 0.0f) ? -comp : comp;
+    }
     dst[i] = v;
   }
 }
@@ -2538,7 +2588,9 @@ static id rb_zego_process_config(int sampleRate, int channel) {
           return;
         }
         _zPaceSleeps++;
-        usleep(1000);
+        // v4.0.52：让出粒度 1ms → 0.5ms。iOS 上 usleep 普遍过睡 20~40%，1ms 实际睡
+        // 1.2~1.4ms，一秒 92 次就是 110ms 的额外停顿；0.5ms 把过睡误差砍掉一半。
+        usleep(500);
         continue;
       }
     }
@@ -2659,6 +2711,47 @@ static id rb_zego_process_config(int sampleRate, int channel) {
       double rtfNow = (dt > 0.0) ? (dt / (double)(RB_WORK_CHUNK / 48.0)) : 0.0;
       _zRtfSm += (rtfNow - _zRtfSm) * 0.05;
     }
+    // v4.0.52：自适应降载。语音活跃段 RTF 一过 1.0，ring 就一定见底（4.0.51 实测热机
+    // RTF 1.28 → 断流 8.5 次/秒）。这里立刻把 DiT 从 3 步降到 2 步（DiT 占语音段
+    // 算力约 2/3，少 1 步省 ~33%）；等 RTF 稳回 0.78 以下满 10 秒，再恢复 3 步保音质。
+    // 只在块边界切换（这里刚好是两块之间），引擎 cache/流式状态不受影响。
+    {
+      double nowS = CFAbsoluteTimeGetCurrent();
+      // 冷启动前几块必然超时（模型首次 Run、页加载），不能因此降档：要求本通已跑满
+      // 300 块（≈6 秒）才允许降载。
+      if (_zRtfSm > 1.00 && _zDitSteps != 2 && _zCallBlocks > 300) {
+        int got = 3;
+        if (mv2) {
+          [_engLock lock];
+          got = rb_meanvc2_set_steps(mv2, 2);
+          [_engLock unlock];
+        }
+        _zDitSteps = got;
+        _zLowRtfSince = 0.0;
+        rb_flog(@"降载：RTF平滑=%.2f>1.00，DiT 降到 %d 步（优先保实时）", _zRtfSm, got);
+      } else if (_zDitSteps == 2 && _zRtfSm < 0.78) {
+        if (_zLowRtfSince <= 0.0) {
+          _zLowRtfSince = nowS;
+        } else if (nowS - _zLowRtfSince > 10.0) {
+          int got = 2;
+          if (mv2) {
+            [_engLock lock];
+            got = rb_meanvc2_set_steps(mv2, 3);
+            [_engLock unlock];
+          }
+          _zDitSteps = got;
+          _zLowRtfSince = 0.0;
+          rb_flog(@"降载：RTF平滑=%.2f<0.78 持续10s，DiT 恢复 %d 步（优先保音质）", _zRtfSm, got);
+        }
+      } else {
+        _zLowRtfSince = 0.0;
+      }
+    }
+    // v4.0.52 遥测：每块的样本数与调用次数，下次真机日志一眼就能看出
+    // "引擎每秒被喂了几块、每块多大"，不用再靠推理。
+    if (_zProcCalls < 100000000) _zProcCalls++;
+    _zProcSamples += n;
+    _zCallBlocks++;
     // v4.0.45：换声 250ms 后复查一次——新声纹到底有没有合成出声音。
     // 日志里"换声后已合成DiT块>0"就是铁证，下次不用再靠猜。
     BOOL spkCheckDue = NO;
@@ -2730,10 +2823,14 @@ static id rb_zego_process_config(int sampleRate, int channel) {
           rb_meanvc2_sections(_mv2, &cMs, &cN, &dMs, &dN, &vMs, &vN, 1);
           [_engLock unlock];
           double secRtf = (cMs + dMs + vMs) / 3000.0;
-          rb_flog(@"分段耗时 content=%.1fms×%d dit=%.1fms×%d voc=%.1fms×%d（3 秒窗口）引擎RTF=%.2f 拼接=%d次 硬砍=%d次/%d样本",
+          double callsPerSec = _zProcCalls / 3.0;
+          double blockSamples = (_zProcCalls > 0) ? (double)_zProcSamples / (double)_zProcCalls : 0.0;
+          rb_flog(@"分段耗时 content=%.1fms×%d dit=%.1fms×%d voc=%.1fms×%d（3 秒窗口）引擎RTF=%.2f 拼接=%d次 硬砍=%d次/%d样本 DiT步=%d 调用=%.1f次/秒 块=%.0f样",
                   cN > 0 ? cMs / cN : 0.0, cN, dN > 0 ? dMs / dN : 0.0, dN,
                   vN > 0 ? vMs / vN : 0.0, vN, secRtf, _zSpliceCross, _zSpliceHard,
-                  _zSpliceDropped);
+                  _zSpliceDropped, _zDitSteps, callsPerSec, blockSamples);
+          _zProcCalls = 0;
+          _zProcSamples = 0;
         }
         _teleMsSum = 0.0;
         _teleBlocks = 0;
