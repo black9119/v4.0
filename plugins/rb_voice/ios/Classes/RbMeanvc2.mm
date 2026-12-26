@@ -318,6 +318,11 @@ struct rb_meanvc2 {
   uint64_t ditIndex = 0;
   int ditSteps = 3;        // v4.0.52：DiT 采样步数，运行时可变（3=常态，2=降载）
                            // 换步只在块边界发生，ts 表按步数重新取，状态/cache 不受影响。
+  // v4.0.53：vocoder 上下文运行时可变。voc 是单块最大头（真机 10 分钟通话
+  // dit 34.8ms / voc 53.1ms），热降频时它先撑不住。左侧历史 24→16、右侧前瞻
+  // 12→8 让 mel 窗口从 ~36 帧缩到 ~28 帧，vocoder 的 Run 成本近似随窗口线性下降。
+  int vocCtx = kVocCtx;
+  int vocRight = kVocRight;
   std::vector<float> kCache, vCache;
   int cacheLen = 0;
 
@@ -747,14 +752,14 @@ done:
 
 static bool vocPump(rb_meanvc2 *c, bool flush) {
   int T = (int)melTotal(c);
-  int target = flush ? T : std::max(0, T - kVocRight);
+  int target = flush ? T : std::max(0, T - c->vocRight);
   if (target <= (int)c->vNext) return true;
   int from = (int)c->vNext;
-  int w0 = std::max(0, from - kVocCtx);
+  int w0 = std::max(0, from - c->vocCtx);
   if (!runVocRun(c, w0, T, from, target)) return false;
   c->vNext = (uint64_t)target;
   if (!flush) {
-    int keepFrom = std::max(0, (int)c->vNext - kVocCtx);
+    int keepFrom = std::max(0, (int)c->vNext - c->vocCtx);
     while ((int)c->melBase < keepFrom && !c->mel.empty()) {
       c->mel.pop_front();
       c->melBase++;
@@ -1365,5 +1370,20 @@ int rb_meanvc2_set_steps(rb_meanvc2 *ctx, int steps) {
   int v = (steps == 2) ? 2 : 3;
   ctx->ditSteps = v;
   return v;
+}
+
+// v4.0.53：运行时切换 vocoder 上下文（左侧历史帧 / 右侧前瞻帧）。
+// 只改窗口尺寸，不动 mel 队列与 vNext，下一次 vocPump 自然按新窗口取。
+// 调用方只在块边界调用，避免同一块内窗口尺寸变化。
+int rb_meanvc2_set_voc_ctx(rb_meanvc2 *ctx, int left, int right) {
+  if (!ctx) return kVocCtx;
+  int l = left, r = right;
+  if (l < 12) l = 12;
+  if (l > 24) l = 24;
+  if (r < 6) r = 6;
+  if (r > 12) r = 12;
+  ctx->vocCtx = l;
+  ctx->vocRight = r;
+  return l;
 }
 } // extern "C"

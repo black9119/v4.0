@@ -264,6 +264,14 @@ static int rb_perm_int(void) {
   double _zLastUnderrunWall; // 最近一次真断流的时刻（秒），2 秒内把输出增益压回 1.0
   int _zDitSteps;          // 当前 DiT 采样步数（3=常态 / 2=降载档）
   double _zLowRtfSince;    // RTF 持续低于 0.78 的起始时刻，用于恢复 3 步
+  // v4.0.53：热降频对策。真机 10 分钟通话（XR/A12）15:38:57 起 thermalState
+  // nominal→fair，单块 13ms→20ms（dit 34.8ms / voc 53.1ms），RTF 0.55→1.05，
+  // 延迟顶格 280ms、断流 182 次。软件层唯一的办法是把稳态算力压到热预算以下：
+  // 一级降 vocoder 上下文 24/12→16/8，二级再降到 12/6，同时锁 DiT 2 步。
+  int _zVocCtx;            // 当前 vocoder 左侧历史帧（24/16/12）
+  int _zVocRight;          // 当前 vocoder 右侧前瞻帧（12/8/6）
+  int _zThermalTier;       // 0=nominal 1=fair 2=serious/critical（只在变化时打日志）
+  double _zNominalSince;   // 热状态回到 nominal 的起始时刻，用于滞回恢复
   int _zProcCalls;         // 3 秒窗口内 process 调用次数（遥测）
   long _zProcSamples;      // 3 秒窗口内 process 处理的样本数（遥测）
   long _zCallBlocks;       // 本通累计推理块数（用于"跑满 6 秒才允许降载"）
@@ -1332,6 +1340,10 @@ static id rb_zego_process_config(int sampleRate, int channel) {
   _zLastUnderrunWall = 0.0;
   _zDitSteps = 3;
   _zLowRtfSince = 0.0;
+  _zVocCtx = 24;
+  _zVocRight = 12;
+  _zThermalTier = 0;
+  _zNominalSince = 0.0;
   _zProcCalls = 0;
   _zProcSamples = 0;
   _zCallBlocks = 0;
@@ -2715,11 +2727,61 @@ static id rb_zego_process_config(int sampleRate, int channel) {
     // RTF 1.28 → 断流 8.5 次/秒）。这里立刻把 DiT 从 3 步降到 2 步（DiT 占语音段
     // 算力约 2/3，少 1 步省 ~33%）；等 RTF 稳回 0.78 以下满 10 秒，再恢复 3 步保音质。
     // 只在块边界切换（这里刚好是两块之间），引擎 cache/流式状态不受影响。
+    // v4.0.53：两条新策略——(a) 阈值 1.00→0.85（真机 10 分钟通话等到 RTF=1.01 才降，
+    // 那时已攒了 18 次断流）；(b) 热状态联动：thermalState 一进 fair 就直接切低算力档，
+    // 不等 RTF 超标（真机 fair 出现在第 1.8 分钟，RTF 超标在第 3 分钟，中间白丢 1 分钟）。
     {
       double nowS = CFAbsoluteTimeGetCurrent();
+      // 热档：0=nominal 1=fair 2=serious/critical
+      int tier = 0;
+      switch (NSProcessInfo.processInfo.thermalState) {
+        case NSProcessInfoThermalStateNominal: tier = 0; break;
+        case NSProcessInfoThermalStateFair: tier = 1; break;
+        default: tier = 2; break;
+      }
+      if (tier > _zThermalTier) {
+        _zNominalSince = 0.0;
+        _zThermalTier = tier;
+        rb_flog(@"热档升到 %d（thermalState 变热），切低算力档", tier);
+      } else if (tier == 0 && _zThermalTier > 0) {
+        // 回冷要滞回：nominal 持续 20 秒才允许升回常态，避免来回抖
+        if (_zNominalSince <= 0.0) {
+          _zNominalSince = nowS;
+        } else if (nowS - _zNominalSince > 20.0) {
+          _zThermalTier = 0;
+          _zNominalSince = 0.0;
+          rb_flog(@"热档降回 0（thermalState 已冷却 20 秒）");
+        }
+      } else if (tier > 0) {
+        _zNominalSince = 0.0;
+      }
+
+      // 目标算力档：热档 1 → ctx 16/8，热档 2 → ctx 12/6；冷则回 24/12（也要求 RTF 低）
+      int wantCtx = 24, wantRight = 12;
+      if (_zThermalTier == 1) {
+        wantCtx = 16; wantRight = 8;
+      } else if (_zThermalTier >= 2) {
+        wantCtx = 12; wantRight = 6;
+      } else if (_zRtfSm > 0.72) {
+        // 冷态但 RTF 仍偏高：先别急着把上下文加回去
+        wantCtx = _zVocCtx; wantRight = _zVocRight;
+      }
+      if (mv2 && (wantCtx != _zVocCtx || wantRight != _zVocRight)) {
+        int got = _zVocCtx;
+        [_engLock lock];
+        got = rb_meanvc2_set_voc_ctx(mv2, wantCtx, wantRight);
+        [_engLock unlock];
+        rb_flog(@"vocoder 上下文 %d/%d → %d/%d（热档=%d RTF平滑=%.2f）",
+                _zVocCtx, _zVocRight, got, wantRight, _zThermalTier, _zRtfSm);
+        _zVocCtx = got;
+        _zVocRight = wantRight;
+      }
+
       // 冷启动前几块必然超时（模型首次 Run、页加载），不能因此降档：要求本通已跑满
       // 300 块（≈6 秒）才允许降载。
-      if (_zRtfSm > 1.00 && _zDitSteps != 2 && _zCallBlocks > 300) {
+      BOOL wantStepDown = (_zRtfSm > 0.85 && _zCallBlocks > 300);
+      if (_zThermalTier >= 1 && _zCallBlocks > 120) wantStepDown = YES; // 热了就先让一步
+      if (wantStepDown && _zDitSteps != 2) {
         int got = 3;
         if (mv2) {
           [_engLock lock];
@@ -2728,8 +2790,9 @@ static id rb_zego_process_config(int sampleRate, int channel) {
         }
         _zDitSteps = got;
         _zLowRtfSince = 0.0;
-        rb_flog(@"降载：RTF平滑=%.2f>1.00，DiT 降到 %d 步（优先保实时）", _zRtfSm, got);
-      } else if (_zDitSteps == 2 && _zRtfSm < 0.78) {
+        rb_flog(@"降载：RTF平滑=%.2f 热档=%d，DiT 降到 %d 步（优先保实时）",
+                _zRtfSm, _zThermalTier, got);
+      } else if (_zDitSteps == 2 && _zThermalTier == 0 && _zRtfSm < 0.78) {
         if (_zLowRtfSince <= 0.0) {
           _zLowRtfSince = nowS;
         } else if (nowS - _zLowRtfSince > 10.0) {
@@ -2810,8 +2873,8 @@ static id rb_zego_process_config(int sampleRate, int channel) {
           posLeft = rb_meanvc2_pos_left(_mv2);
           [_engLock unlock];
         }
-        rb_flog(@"长通话遥测 热=%@ RTF=%.2f 单块=%.0fms 积压=%d 丢弃=%d 溢丢=%d 延迟=%.0fms(基准%.0fms) 环余量=%dms 断流=%d 微洞=%d 节流=%d 段重置=%d 静跳=%d 拼接=%d 位余=%d 已通话=%.1f分钟",
-                th, rtfT, avgT, _pendN, _pendDropped, _zOverflowDrops, _zDelay / 48.0, baseD / 48.0,
+        rb_flog(@"长通话遥测 热=%@ 热档=%d RTF=%.2f 单块=%.0fms 积压=%d 丢弃=%d 溢丢=%d 延迟=%.0fms(基准%.0fms) 环余量=%dms 断流=%d 微洞=%d 节流=%d 段重置=%d 静跳=%d 拼接=%d 位余=%d 已通话=%.1f分钟",
+                th, _zThermalTier, rtfT, avgT, _pendN, _pendDropped, _zOverflowDrops, _zDelay / 48.0, baseD / 48.0,
                 ringMs, _zUnderrunEvents, _zMicroGaps, _zPaceSleeps, _zSegmentResets,
                 _zSkipSilentChunks, _zSpliceCross, posLeft, (nowT - _teleCallStart) / 60.0);
         // v4.0.51：分段耗时——thread 到底压住了哪一段，看这行。
@@ -2825,10 +2888,10 @@ static id rb_zego_process_config(int sampleRate, int channel) {
           double secRtf = (cMs + dMs + vMs) / 3000.0;
           double callsPerSec = _zProcCalls / 3.0;
           double blockSamples = (_zProcCalls > 0) ? (double)_zProcSamples / (double)_zProcCalls : 0.0;
-          rb_flog(@"分段耗时 content=%.1fms×%d dit=%.1fms×%d voc=%.1fms×%d（3 秒窗口）引擎RTF=%.2f 拼接=%d次 硬砍=%d次/%d样本 DiT步=%d 调用=%.1f次/秒 块=%.0f样",
+          rb_flog(@"分段耗时 content=%.1fms×%d dit=%.1fms×%d voc=%.1fms×%d（3 秒窗口）引擎RTF=%.2f 拼接=%d次 硬砍=%d次/%d样本 DiT步=%d 词上下文=%d/%d 调用=%.1f次/秒 块=%.0f样",
                   cN > 0 ? cMs / cN : 0.0, cN, dN > 0 ? dMs / dN : 0.0, dN,
                   vN > 0 ? vMs / vN : 0.0, vN, secRtf, _zSpliceCross, _zSpliceHard,
-                  _zSpliceDropped, _zDitSteps, callsPerSec, blockSamples);
+                  _zSpliceDropped, _zDitSteps, _zVocCtx, _zVocRight, callsPerSec, blockSamples);
           _zProcCalls = 0;
           _zProcSamples = 0;
         }

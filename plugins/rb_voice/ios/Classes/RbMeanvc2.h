@@ -99,6 +99,10 @@ void rb_meanvc2_reset_stats(rb_meanvc2 *ctx);
 /// v4.0.52：运行时切换 DiT 采样步数（2=降载档 / 3=常态）。只在块边界调用。
 int rb_meanvc2_set_steps(rb_meanvc2 *ctx, int steps);
 
+/// v4.0.53：运行时切换 vocoder 上下文（左侧历史帧 / 右侧前瞻帧，夹到 12..24 / 6..12）。
+/// 热降频时缩小窗口换算力；只在块边界调用。返回实际生效的左侧帧数。
+int rb_meanvc2_set_voc_ctx(rb_meanvc2 *ctx, int left, int right);
+
 /// 最近一次错误描述（创建/推理失败时用于日志）
 const char *rb_meanvc2_last_error(rb_meanvc2 *ctx);
 
