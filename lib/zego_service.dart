@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
@@ -5,6 +6,7 @@ import 'package:rb_voice/rb_voice.dart';
 import 'package:zego_express_engine/zego_express_engine.dart';
 
 import 'globals.dart';
+import 'zego_endpoint_store.dart';
 
 /// Zego 语音房 + A/B 端信令
 ///
@@ -84,16 +86,47 @@ class ZegoService {
   /// 以前只在 debugPrint 里打，界面上完全看不出来，用户会以为「变声没效果」。
   String? voiceFallbackReason;
 
+
+  // ==================== 线路（Zego AppID）切换 ====================
+
+  /// idle / preparing（等对端确认）/ switching（重建引擎）/ verifying（等对端握手）/ done / failed
+  String switchPhase = 'idle';
+
+  /// 切换过程的状态变化，B 端面板据此显示「对端已同步 / 失败原因」
+  void Function(String phase, String text)? onSwitchStatus;
+
+  Timer? _switchTimer;
+  Timer? _verifyTimer;
+  Timer? _helloTimer;
+  Completer<bool>? _ackCompleter;
+  String _switchNonce = '';
+  int _switchTarget = -1;
+
+  bool get switchBusy =>
+      switchPhase == 'preparing' ||
+      switchPhase == 'switching' ||
+      switchPhase == 'verifying';
+
+  /// 通话中不许切：切线路必须销毁引擎重建，会把两端流全掐断
+  bool get canSwitchEndpoint => !_publishing && !switchBusy;
+
+  /// 当前线路（界面显示用）
+  ZegoEndpoint get currentEndpoint => ZegoEndpointStore.active;
+
   /// MeanVC2 模型加载失败：不再降级原声，由 B 端直接挂断本通。
   bool voiceModelLoadFailed = false;
 
   Future<void> init() async {
     if (_initialized) return;
+    // 线路池：默认内置线路，切过就在本地下次直接用，不用重装 App
+    await ZegoEndpointStore.ensureLoaded();
+    final ZegoEndpoint ep = ZegoEndpointStore.active;
     final ZegoEngineProfile profile = ZegoEngineProfile(
-      Globals.zegoAppId,
+      ep.appId,
       ZegoScenario.Communication,
-      appSign: Globals.zegoAppSign,
+      appSign: ep.appSign,
     );
+    RbVoice.instance.logf('Zego 建引擎：线路=${ep.name} appId=${ep.appId}');
     await ZegoExpressEngine.createEngineWithProfile(profile);
 
     // 静态回调必须紧跟着 createEngine 注册，并且绝对不能排在"调音频参数"后面：
@@ -175,6 +208,8 @@ class ZegoService {
         if (data == null) continue;
         // 忽略自己发的信令
         if ((data['from'] ?? '').toString() == _instance._userId) continue;
+        // 线路切换相关信令在服务层内部消化，不打扰界面
+        if (_instance._handleSwitchSignal(data)) continue;
         if (data['type'] == 'command') {
           _instance.onCommandReceived?.call((data['action'] ?? '').toString());
         }
@@ -1096,6 +1131,324 @@ class ZegoService {
     } catch (e) {
       debugPrint('[Zego] 退出房间失败: $e');
     }
+  }
+
+  // ==================== 线路（AppID）切换 ====================
+
+  /// 用当前选中的线路重建引擎，并自动用原身份重新登录房间。
+  ///
+  /// 换 AppID 只能销毁引擎重建（appID 写在 profile 里，创建后改不了），
+  /// 所以这条路径上必须先把推/拉流全停干净，否则旧引擎的流会挂在新引擎上。
+  Future<bool> restartEngine() async {
+    final String keepUser = _userId;
+    try {
+      await logoutRoom();
+    } catch (e) {
+      RbVoice.instance.logf('切换线路：退出房间失败（继续）$e');
+    }
+    try {
+      await ZegoExpressEngine.destroyEngine();
+    } catch (e) {
+      RbVoice.instance.logf('切换线路：销毁引擎失败（继续）$e');
+    }
+    _initialized = false;
+    _roomJoined = false;
+    _publishing = false;
+    _customCapture = false;
+    _inlineCapture = false;
+    _playingStreams.clear();
+    _roomStreams.clear();
+    _playGen++;
+    _publishGen++;
+    _userId = '';
+    try {
+      await init();
+    } catch (e) {
+      RbVoice.instance.logf('切换线路：新建引擎失败 $e');
+      return false;
+    }
+    if (keepUser.isNotEmpty) {
+      try {
+        await loginRoom(keepUser);
+      } catch (e) {
+        RbVoice.instance.logf('切换线路：重新登录房间失败 $e');
+        return false;
+      }
+    }
+    return _initialized;
+  }
+
+  /// B 端发起：把线路切到 [index]。
+  ///
+  /// 必须双端同时切，否则两端 appID 不同 = 进不了同一个房间 = 打不通。
+  /// 流程：请求 → 对端确认 → 约定时刻双方重建 → 新房间互发 hello → 确认成功；
+  /// 任何一步失败都回滚到上一条可用线路，绝不把两端留在不同房间。
+  Future<void> requestSwitch(int index) async {
+    await ZegoEndpointStore.ensureLoaded();
+    if (index < 0 || index >= ZegoEndpointStore.endpoints.length) return;
+    if (_publishing) {
+      onSwitchStatus?.call('failed', '通话中不能切换线路，先挂断');
+      return;
+    }
+    if (switchBusy) return;
+
+    final ZegoEndpoint target = ZegoEndpointStore.endpoints[index];
+    if (!target.isValid) {
+      onSwitchStatus?.call('failed', '这条线路没填 AppSign，先用不了');
+      return;
+    }
+    final String nonce = DateTime.now().millisecondsSinceEpoch.toString();
+    _switchNonce = nonce;
+    _switchTarget = index;
+    switchPhase = 'preparing';
+    onSwitchStatus?.call('preparing', '等待对端确认…');
+    RbVoice.instance
+        .logf('切换线路：请求 ${target.name} appId=${target.appId} nonce=$nonce');
+
+    // 先落盘 pending：App 在切换途中被杀，下次启动会自动回滚
+    await ZegoEndpointStore.beginPending(index, nonce);
+
+    // 用「相对延时」而不是绝对时间戳：两台手机的时钟可能差几秒，
+    // 传时间戳会让一端早切很久，另一端还在等。传延时则各自按本地时钟算，
+    // 实际误差只有信令往返的 100ms 量级。
+    const int leadMs = 2500;
+    _ackCompleter = Completer<bool>();
+    try {
+      await send(<String, dynamic>{
+        'type': 'zego_switch_prepare',
+        'nonce': nonce,
+        'name': target.name,
+        'appId': target.appId,
+        'appSign': target.appSign,
+        'D': leadMs,
+      });
+    } catch (e) {
+      _ackCompleter = null;
+      await _abortSwitch('信令发不出去（可能不在房间），已取消切换');
+      return;
+    }
+
+    bool acked = false;
+    try {
+      acked = await _ackCompleter!.future
+          .timeout(const Duration(seconds: 3), onTimeout: () => false);
+    } catch (_) {
+      acked = false;
+    }
+    _ackCompleter = null;
+    if (!acked) {
+      await _abortSwitch('对端未响应，已取消切换（两端必须同时在线）');
+      return;
+    }
+    _scheduleSwitchAt(
+        DateTime.now().millisecondsSinceEpoch + leadMs);
+  }
+
+  void _scheduleSwitchAt(int epochMs) {
+    int delay = epochMs - DateTime.now().millisecondsSinceEpoch;
+    if (delay < 300) delay = 300;
+    _switchTimer?.cancel();
+    _switchTimer = Timer(Duration(milliseconds: delay), _performSwitch);
+  }
+
+  Future<void> _performSwitch() async {
+    if (_switchTarget < 0) return;
+    switchPhase = 'switching';
+    onSwitchStatus?.call('switching', '切换中，正在重建语音引擎…');
+    await ZegoEndpointStore.select(_switchTarget);
+    final bool ok = await restartEngine();
+    if (!ok) {
+      await _rollbackSwitch('重建引擎失败，已回滚');
+      return;
+    }
+    switchPhase = 'verifying';
+    onSwitchStatus?.call('verifying', '等待对端握手…');
+    // 反复打招呼：两端重建耗时不同，一次可能擦肩而过
+    _startHelloLoop();
+    _verifyTimer?.cancel();
+    _verifyTimer = Timer(const Duration(seconds: 15), () {
+      if (switchPhase == 'verifying') {
+        _rollbackSwitch('对端未同步，已回滚到上一条线路');
+      }
+    });
+  }
+
+  void _startHelloLoop() {
+    Timer? loop;
+    loop = Timer.periodic(const Duration(milliseconds: 1200), (Timer t) async {
+      if (switchPhase != 'verifying' && switchPhase != 'done') {
+        t.cancel();
+        return;
+      }
+      try {
+        await send(<String, dynamic>{
+          'type': 'zego_hello',
+          'nonce': _switchNonce,
+        });
+      } catch (_) {}
+    });
+    _helloTimer = loop;
+  }
+
+  Future<void> _commitSwitch() async {
+    if (_switchTarget < 0) return;
+    _verifyTimer?.cancel();
+    await ZegoEndpointStore.markGood(_switchTarget);
+    switchPhase = 'done';
+    onSwitchStatus?.call('done', '线路已切换：${ZegoEndpointStore.active.name}');
+    RbVoice.instance.logf('切换线路：已生效 ${ZegoEndpointStore.active.name}');
+    _switchTarget = -1;
+    _switchNonce = '';
+    // hello 循环继续跑一小会儿，让对端也能确认（对端可能晚 1~2 秒才重建完）
+    Timer(const Duration(seconds: 10), () {
+      _helloTimer?.cancel();
+      if (switchPhase == 'done') switchPhase = 'idle';
+    });
+  }
+
+  Future<void> _abortSwitch(String reason) async {
+    _switchTimer?.cancel();
+    _verifyTimer?.cancel();
+    _helloTimer?.cancel();
+    switchPhase = 'failed';
+    _switchTarget = -1;
+    _switchNonce = '';
+    await ZegoEndpointStore.clearPending();
+    // 注意：这里不能 select(lastGood)。abort 表示还没重建引擎，实际仍在原线路上，
+    // 如果改了选中项却不重启引擎，界面显示的线路和真实 appID 就对不上了。
+    onSwitchStatus?.call('failed', reason);
+  }
+
+  Future<void> _rollbackSwitch(String reason) async {
+    _switchTimer?.cancel();
+    _verifyTimer?.cancel();
+    _helloTimer?.cancel();
+    _switchTarget = -1;
+    _switchNonce = '';
+    await ZegoEndpointStore.clearPending();
+    await ZegoEndpointStore.select(ZegoEndpointStore.lastGood);
+    switchPhase = 'failed';
+    await restartEngine();
+    switchPhase = 'idle';
+    onSwitchStatus?.call('failed', reason);
+    try {
+      await send(<String, dynamic>{'type': 'zego_rollback'});
+    } catch (_) {}
+  }
+
+  /// 返回 true 表示这条信令已被线路切换逻辑吃掉
+  bool _handleSwitchSignal(Map<String, dynamic> data) {
+    final String type = (data['type'] ?? '').toString();
+    if (type != 'zego_switch_prepare' &&
+        type != 'zego_switch_ack' &&
+        type != 'zego_switch_nack' &&
+        type != 'zego_hello' &&
+        type != 'zego_rollback') {
+      return false;
+    }
+
+    if (type == 'zego_switch_prepare') {
+      final String nonce = (data['nonce'] ?? '').toString();
+      final int appId = int.tryParse((data['appId'] ?? 0).toString()) ?? 0;
+      final String sign = (data['appSign'] ?? '').toString();
+      final String name = (data['name'] ?? '').toString();
+      int leadMs = int.tryParse((data['D'] ?? 0).toString()) ?? 2500;
+      if (leadMs < 600) leadMs = 600;
+      if (leadMs > 6000) leadMs = 6000;
+      if (nonce.isEmpty || appId <= 0 || sign.isEmpty) return true;
+      if (_publishing) {
+        unawaited(send(<String, dynamic>{
+          'type': 'zego_switch_nack',
+          'nonce': nonce,
+          'reason': '对端正在通话',
+        }));
+        return true;
+      }
+      if (switchBusy) {
+        unawaited(send(<String, dynamic>{
+          'type': 'zego_switch_nack',
+          'nonce': nonce,
+          'reason': '对端正在切换中',
+        }));
+        return true;
+      }
+      unawaited(() async {
+        // 对端的 index 是他自己列表里的，本机必须按 AppID 落到自己的池里
+        final int localIndex =
+            await ZegoEndpointStore.upsert(name, appId, sign);
+        _switchNonce = nonce;
+        _switchTarget = localIndex;
+        switchPhase = 'preparing';
+        onSwitchStatus?.call('preparing', '对端请求切换线路…');
+        await ZegoEndpointStore.beginPending(localIndex, nonce);
+        await send(<String, dynamic>{
+          'type': 'zego_switch_ack',
+          'nonce': nonce,
+        });
+        // 扣掉信令已经飞过来的时间，双方尽量同一时刻重建
+        _scheduleSwitchAt(DateTime.now().millisecondsSinceEpoch + leadMs - 200);
+      }());
+      return true;
+    }
+
+    if (type == 'zego_switch_ack') {
+      final String nonce = (data['nonce'] ?? '').toString();
+      if (nonce == _switchNonce &&
+          _ackCompleter != null &&
+          !_ackCompleter!.isCompleted) {
+        _ackCompleter!.complete(true);
+      }
+      return true;
+    }
+
+    if (type == 'zego_switch_nack') {
+      final String nonce = (data['nonce'] ?? '').toString();
+      final String reason = (data['reason'] ?? '对端拒绝').toString();
+      if (nonce == _switchNonce &&
+          _ackCompleter != null &&
+          !_ackCompleter!.isCompleted) {
+        _ackCompleter!.complete(false);
+      }
+      unawaited(_abortSwitch('切换被拒绝：$reason'));
+      return true;
+    }
+
+    if (type == 'zego_hello') {
+      final String nonce = (data['nonce'] ?? '').toString();
+      if (switchPhase == 'verifying' && nonce == _switchNonce) {
+        unawaited(() async {
+          await _commitSwitch();
+          // 回一个 hello，让对端也能确认（它可能正等着我们的招呼）
+          try {
+            await send(<String, dynamic>{
+              'type': 'zego_hello',
+              'nonce': nonce,
+            });
+          } catch (_) {}
+        }());
+      }
+      // 注意：done 阶段绝不能回 hello。两端都 done 时互相回包会变成无限乒乓，
+      // 每个 hello 都触发一次回复，信令量会以网络速度涨上去。
+      // 靠各自 commit 后的 hello 循环（10 秒）覆盖对端可能更慢的重建窗口。
+      return true;
+    }
+
+    // zego_rollback：对端回了旧线路，本机也跟上，避免两端分居两个房间
+    if (type == 'zego_rollback') {
+      if (switchBusy) {
+        unawaited(_rollbackSwitch('对端已回滚，本机同步回滚'));
+      } else if (ZegoEndpointStore.current != ZegoEndpointStore.lastGood) {
+        unawaited(() async {
+          await ZegoEndpointStore.select(ZegoEndpointStore.lastGood);
+          switchPhase = 'switching';
+          await restartEngine();
+          switchPhase = 'idle';
+          onSwitchStatus?.call('idle', '已跟随对端回滚');
+        }());
+      }
+      return true;
+    }
+    return false;
   }
 
   Map<String, dynamic>? _decode(String value) {

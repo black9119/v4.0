@@ -12,6 +12,8 @@ import 'glass.dart';
 import 'globals.dart';
 import 'phone_attribution.dart';
 import 'pressable.dart';
+import 'ui_b_panels.dart';
+import 'zego_endpoint_store.dart';
 import 'zego_service.dart';
 
 /// B 端：图11 接听页（常驻等待来电）
@@ -44,6 +46,10 @@ class _BCallScreenState extends State<BCallScreen> {
   bool _accepting = false;
   bool _finishing = false;
   Map<String, dynamic>? _pendingInvite;
+
+  // ---- ID 控制面板（输入框等控件在 IdControlPanel 内部）----
+  String _switchPhase = 'idle';
+  String _switchText = '';
   // v4.0.45：把"本通实际在用的音色"和"偏好（下一通用什么）"分开。
   // 热切失败时界面不能再显示成一个已经生效的新音色。
   String _voiceActual = '';
@@ -61,6 +67,15 @@ class _BCallScreenState extends State<BCallScreen> {
     // B 端已去掉「免提」「耳返」按钮：免提只在 A 端操作；耳返常关避免外放啸叫。
     Globals.sidetoneEnabled = false;
     _zego.onSignalReceived = _onSignal;
+    // 线路切换的进度/结果（服务层推进，界面只负责显示）
+    _zego.onSwitchStatus = (String phase, String text) {
+      if (!mounted) return;
+      setState(() {
+        _switchPhase = phase;
+        _switchText = text;
+      });
+    };
+    await ZegoEndpointStore.ensureLoaded();
     await _zego.loginRoom('B_User');
     // 上次选过音色进页面就预热，接听那一刻直接是变声后的声音
     if (Globals.voiceModel.isNotEmpty) {
@@ -516,104 +531,11 @@ class _BCallScreenState extends State<BCallScreen> {
   }
 
   Future<void> _openPresetPicker() async {
-    final String? picked = await showCupertinoModalPopup<String>(
+    await showCupertinoModalPopup<void>(
       context: context,
-      builder: (BuildContext c) => _sheet(
-        title: '端侧音色',
-        child: ListView(
-          padding: EdgeInsets.zero,
-          children: <Widget>[
-            _sheetHeader('原声'),
-            _modelTile(const <String>['', '原声（关闭变声）']),
-            _sheetHeader('MeanVC2 明星音色 · 120ms 流式'),
-            ...Globals.meanvc2VoiceModels.map(_modelTile),
-            const SizedBox(height: 12),
-          ],
-        ),
-      ),
-    );
-    if (picked == null) return;
-    await _applyVoiceModel(picked);
-  }
-
-  Widget _sheet({required String title, required Widget child}) {
-    return Container(
-      height: 560,
-      decoration: const BoxDecoration(
-        color: Color(0xF21C1C1E),
-        borderRadius: BorderRadius.vertical(top: Radius.circular(14)),
-      ),
-      child: SafeArea(
-        top: false,
-        child: Column(
-          children: <Widget>[
-            Padding(
-              padding: const EdgeInsets.fromLTRB(18, 14, 18, 10),
-              child: Row(
-                children: <Widget>[
-                  Text(
-                    title,
-                    style: const TextStyle(
-                      color: Colors.white,
-                      fontSize: 17,
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
-                  const Spacer(),
-                  Pressable(
-                    onTap: () => Navigator.of(context).pop(),
-                    child: const Text(
-                      '完成',
-                      style: TextStyle(color: Color(0xFF0A84FF), fontSize: 15),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-            const Divider(color: Color(0x33FFFFFF), height: 1),
-            Expanded(child: child),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _sheetHeader(String text) {
-    return Container(
-      width: double.infinity,
-      padding: const EdgeInsets.fromLTRB(18, 14, 18, 6),
-      child: Text(
-        text,
-        style: const TextStyle(color: Color(0x8AFFFFFF), fontSize: 12),
-      ),
-    );
-  }
-
-  Widget _modelTile(List<String> m) {
-    final String id = m[0];
-    final String name = m[1];
-    final bool sel = Globals.voiceModel == id;
-    return GestureDetector(
-      behavior: HitTestBehavior.opaque,
-      onTap: () => Navigator.of(context).pop(id),
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 13),
-        color: sel ? const Color(0x1F0A84FF) : Colors.transparent,
-        child: Row(
-          children: <Widget>[
-            Text(
-              name,
-              style: const TextStyle(color: Colors.white, fontSize: 15),
-            ),
-            const Spacer(),
-            if (sel)
-              const Padding(
-                padding: EdgeInsets.only(left: 8),
-                child: Icon(CupertinoIcons.checkmark,
-                    color: Color(0xFF0A84FF), size: 16),
-              ),
-          ],
-        ),
+      builder: (BuildContext c) => VoicePickerSheet(
+        onPick: (String id) => _applyVoiceModel(id),
+        onAutoChanged: (bool v) => Globals.saveAutoVoiceEnabled(v),
       ),
     );
   }
@@ -768,6 +690,7 @@ class _BCallScreenState extends State<BCallScreen> {
     AudioManager().stop();
     _zego.stopPublish();
     _zego.onSignalReceived = null;
+    _zego.onSwitchStatus = null;
     _zego.logoutRoom();
     super.dispose();
   }
@@ -962,6 +885,87 @@ class _BCallScreenState extends State<BCallScreen> {
   }
 
   Widget _buildPanel() {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: <Widget>[
+        _buildVoiceCommandPanel(),
+        _buildIdPanel(),
+      ],
+    );
+  }
+
+  /// 当前音色的配色（下拉入口左侧的小圆点，与弹层序号颜色一致）
+  Color get _voiceAccent => voiceAccentFor(Globals.voiceModel);
+
+  Widget _buildIdPanel() {
+    final bool onCall = _status == 'in_call' || _status == 'mirror';
+    final String busyText = onCall
+        ? '通话中不可切换'
+        : (_zego.switchBusy ? '切换中…' : '双端在线才可切换');
+    return IdControlPanel(
+      canSwitch: !onCall && _zego.canSwitchEndpoint,
+      busyText: busyText,
+      statusPhase: _switchPhase,
+      statusText: _switchText,
+      onSelect: _switchEndpoint,
+      onSave: _saveEndpointFromInput,
+    );
+  }
+
+  /// 选择线路：必须先跟对端确认，两端同时重建引擎才切得过去
+  Future<void> _switchEndpoint(int index) async {
+    await ZegoEndpointStore.ensureLoaded();
+    if (index < 0 || index >= ZegoEndpointStore.endpoints.length) return;
+    if (index == ZegoEndpointStore.current) {
+      _snack('这条线路已经在用');
+      return;
+    }
+    if (_status == 'in_call' || _status == 'mirror') {
+      _snack('通话中不能切换线路，先挂断');
+      return;
+    }
+    if (!_zego.canSwitchEndpoint) {
+      _snack('正在切换中，稍等');
+      return;
+    }
+    final ZegoEndpoint ep = ZegoEndpointStore.endpoints[index];
+    if (!ep.isValid) {
+      _snack('这条线路缺 AppSign，点开下面折叠行补上再切');
+      return;
+    }
+    setState(() {
+      _switchPhase = 'preparing';
+      _switchText = '等待对端确认…';
+    });
+    await _zego.requestSwitch(index);
+  }
+
+  /// 保存输入框里的 AppID(+AppSign)，然后立刻尝试切过去
+  Future<void> _saveEndpointFromInput(int appId, String appSign) async {
+    if (_status == 'in_call' || _status == 'mirror') {
+      _snack('通话中不能改线路，先挂断');
+      return;
+    }
+    await ZegoEndpointStore.ensureLoaded();
+    String sign = appSign;
+    if (sign.isEmpty) {
+      final int i = ZegoEndpointStore.endpoints
+          .indexWhere((ZegoEndpoint e) => e.appId == appId);
+      if (i >= 0) sign = ZegoEndpointStore.endpoints[i].appSign;
+    }
+    if (sign.isEmpty) {
+      _snack('新 AppID 必须同时填 AppSign（点开下面的折叠行）');
+      return;
+    }
+    final int index = await ZegoEndpointStore.upsert('线路', appId, sign);
+    if (!mounted) return;
+    final String tag =
+        (index == ZegoEndpointStore.current) ? '（当前线路）' : '';
+    _snack('已保存 AppID $appId$tag');
+    await _switchEndpoint(index);
+  }
+
+  Widget _buildVoiceCommandPanel() {
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 16),
       child: GlassPanel(
@@ -1004,6 +1008,7 @@ class _BCallScreenState extends State<BCallScreen> {
               _pickerRow(
                   label: '端侧音色',
                   value: _voiceRowValue,
+                  accent: _voiceAccent,
                   onTap: _openPresetPicker),
               const SizedBox(height: 6),
               Text(
@@ -1037,6 +1042,7 @@ class _BCallScreenState extends State<BCallScreen> {
     required String label,
     required String value,
     required VoidCallback onTap,
+    Color? accent,
   }) {
     return Pressable(
       onTap: onTap,
@@ -1050,6 +1056,14 @@ class _BCallScreenState extends State<BCallScreen> {
         ),
         child: Row(
           children: <Widget>[
+            if (accent != null) ...<Widget>[
+              Container(
+                width: 8,
+                height: 8,
+                decoration: BoxDecoration(color: accent, shape: BoxShape.circle),
+              ),
+              const SizedBox(width: 8),
+            ],
             Text(
               label,
               style: const TextStyle(color: Color(0x99FFFFFF), fontSize: 13),

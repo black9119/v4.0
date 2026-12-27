@@ -11,7 +11,7 @@ import 'package:rb_voice/rb_voice.dart';
 /// v4.0.46：这个标记必须和 pubspec.yaml 的 version 同步改。
 /// 之前从 4.0.42 起一直写死 v442+91，导致 4.0.43/44/45 通关日志都显示 v442+91，
 /// 排查时误判成"手机上装的是 4.0.42"。
-const String kBuildTag = 'v459+108';
+const String kBuildTag = 'v460+109'; // v4.0.60：B 端新增 ID 线路面板 + 音色选择弹层重做（与 5.0.19 同源）
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();

@@ -422,6 +422,13 @@ class Globals {
     }
   }
 
+  /// 音色选择弹层里的「自动轮换」开关（不切音色，只开/关轮换）
+  static Future<void> saveAutoVoiceEnabled(bool on) async {
+    autoVoiceEnabled = on;
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(_kAutoVoiceEnabled, on);
+  }
+
   static Future<void> saveRole(String role) async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString(_kRole, role);
