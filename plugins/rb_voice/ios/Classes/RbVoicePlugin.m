@@ -5,6 +5,7 @@
 #import "rb_ns.h"
 
 #import <AVFoundation/AVFoundation.h>
+#import <CallKit/CallKit.h>
 #import <Flutter/Flutter.h>
 #import <mach/mach.h>
 #import <math.h>
@@ -131,7 +132,7 @@ static void rb_log_footprint(NSString *tag) {
   rb_flog(@"内存%@ footprint=%.0fMB（iPhone XR 可用上限约 1.4GB）", tag, rb_footprint_mb());
 }
 
-@interface RbVoicePlugin ()
+@interface RbVoicePlugin () <CXCallObserverDelegate>
 - (void)handleFloats:(const float *)src frames:(int)frames;
 - (BOOL)startEngineWithSessionSetup:(BOOL)doSessionSetup;
 - (void)teardownEngineKeepModel;
@@ -333,6 +334,12 @@ static int rb_perm_int(void) {
   double _teleMsSum;     // 本遥测周期内推理耗时累计(ms)
   int _teleBlocks;       // 本遥测周期内推理块数
   NSRecursiveLock *_engLock; // 只锁"引擎生命周期"，推理期间不堵 Zego 采集回调
+  // v4.0.61：第三方通话（运营商来电 / 其他 VoIP）检测。我们不是 CallKit 通话，
+  // 系统遇到真实来电只会把会话中断，不会通知对端，所以这里自己观察并推给 Dart 收尾。
+  CXCallObserver *_callObserver;
+  BOOL _carrierCallAnswered;
+  BOOL _lastInterruptBegan;
+  int _interruptCount;
   BOOL _zRouteObserverOn;
   int _zCallbacks;       // 回调次数，用于首帧/异常日志
   int _zLastSampleRate;  // 上次回调的采样率，变了就报一次
@@ -375,6 +382,13 @@ static int rb_perm_int(void) {
                                                name:AVAudioSessionRouteChangeNotification
                                              object:nil];
   instance->_zRouteObserverOn = YES;
+  // 第三方通话检测：CXCallObserver（公开框架，无需 CallKit 权限）+ 会话中断通知
+  instance->_callObserver = [[CXCallObserver alloc] init];
+  [instance->_callObserver setDelegate:instance queue:dispatch_get_main_queue()];
+  [[NSNotificationCenter defaultCenter] addObserver:instance
+                                           selector:@selector(rb_onSessionInterrupt:)
+                                               name:AVAudioSessionInterruptionNotification
+                                             object:nil];
   rb_flog(@"=== 插件注册 pid=%d ===", (int)getpid());
   rb_log_footprint(@"启动");
   [registrar addMethodCallDelegate:instance channel:channel];
@@ -1137,6 +1151,74 @@ static UIWindow *rb_prox_key_window(void) {
   } else {
     rb_flog(@"音频会话已激活 category=PlayAndRecord mode=VoiceChat");
   }
+}
+
+// ---------------- 第三方通话（运营商来电 / 其他 VoIP）检测 ----------------
+
+/// 统一出口：把通话事件推给 Dart（主队列，Dart 侧按 UI 线程处理）。
+- (void)rb_emitCallEvent:(NSDictionary *)ev {
+  FlutterMethodChannel *ch = _channel;
+  if (!ch) return;
+  NSMutableDictionary *m = [NSMutableDictionary dictionaryWithDictionary:ev];
+  m[@"at"] = @([[NSDate date] timeIntervalSince1970]);
+  dispatch_async(dispatch_get_main_queue(), ^{
+    [ch invokeMethod:@"callEvent" arguments:m];
+  });
+}
+
+/// 会话中断：运营商来电、闹钟、Siri、其他 App 抢会话都会走到这里。
+/// 通话中一旦 began，麦克风就已经被系统收走，我们这通事实上没法继续。
+- (void)rb_onSessionInterrupt:(NSNotification *)note {
+  NSDictionary *ui = note.userInfo;
+  NSNumber *type = ui[AVAudioSessionInterruptionTypeKey];
+  AVAudioSessionInterruptionType t = (AVAudioSessionInterruptionType)[type integerValue];
+  BOOL began = (t == AVAudioSessionInterruptionTypeBegan);
+  _lastInterruptBegan = began;
+  if (began) {
+    _interruptCount++;
+    rb_flog(@"【第三方通话】音频会话被中断（第 %d 次）引擎=%d 运营商通话=%d 路由=[%@]",
+            _interruptCount, (int)_running, (int)_carrierCallAnswered,
+            [self routeDescription]);
+  } else {
+    NSNumber *opt = ui[AVAudioSessionInterruptionOptionKey];
+    BOOL shouldResume =
+        ((AVAudioSessionInterruptionOptions)[opt integerValue] &
+         AVAudioSessionInterruptionOptionShouldResume) != 0;
+    rb_flog(@"【第三方通话】音频会话中断结束 shouldResume=%d 引擎=%d", (int)shouldResume,
+            (int)_running);
+  }
+  [self rb_emitCallEvent:@{
+    @"kind" : began ? @"sessionInterrupted" : @"sessionResumed",
+    @"interruptCount" : @(_interruptCount),
+    @"engineRunning" : @(_running),
+  }];
+}
+
+/// CXCallObserver：系统里所有真实（蜂窝）通话的状态，来电/接通/挂断各回调一次。
+- (void)callObserver:(CXCallObserver *)callObserver callChanged:(CXCall *)call {
+  if (call == nil) return;
+  BOOL incoming = !call.isOutgoing;
+  BOOL ended = call.hasEnded;
+  BOOL answered = call.hasConnected && !ended;
+  if (answered) _carrierCallAnswered = YES;
+  NSString *kind = @"carrierEnded";
+  if (!ended && incoming && !answered) {
+    kind = @"carrierIncoming";
+  } else if (answered) {
+    kind = @"carrierAnswered";
+  } else if (!ended && !incoming) {
+    kind = @"carrierOutgoing";
+  }
+  if (ended) _carrierCallAnswered = NO;
+  rb_flog(@"【第三方通话】运营商通话状态 %@ 来电=%d 接通=%d 结束=%d 引擎=%d",
+          kind, (int)incoming, (int)answered, (int)ended, (int)_running);
+  [self rb_emitCallEvent:@{
+    @"kind" : kind,
+    @"incoming" : @(incoming),
+    @"answered" : @(answered),
+    @"ended" : @(ended),
+    @"engineRunning" : @(_running),
+  }];
 }
 
 /// 路由变化（插拔耳机、连上蓝牙、拔掉线）：换设备等于换时钟域，

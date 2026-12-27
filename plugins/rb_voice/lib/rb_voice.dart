@@ -19,6 +19,9 @@ class RbVoice {
 
   void Function(Uint8List data)? onPcm;
 
+  /// v4.0.61：第三方通话事件（运营商来电/接通/挂断、音频会话中断/恢复）。
+  void Function(Map<String, dynamic> ev)? onCallEvent;
+
   bool _hooked = false;
   Future<bool>? _warming;
 
@@ -58,6 +61,9 @@ class RbVoice {
       if (call.method == 'pcm') {
         final Uint8List? data = _asBytes(call.arguments);
         if (data != null) onPcm?.call(data);
+      } else if (call.method == 'callEvent') {
+        final Object? arg = call.arguments;
+        if (arg is Map) onCallEvent?.call(Map<String, dynamic>.from(arg));
       }
       return null;
     });

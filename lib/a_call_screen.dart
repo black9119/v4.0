@@ -15,6 +15,7 @@ import 'globals.dart';
 import 'keypad.dart';
 import 'phone_attribution.dart';
 import 'pressable.dart';
+import 'third_party_call.dart';
 import 'zego_service.dart';
 
 /// A 端：图7 去电中 / 图10 通话中 / 图8 通话中拨号键盘
@@ -94,6 +95,8 @@ class _ACallScreenState extends State<ACallScreen> {
     Globals.speakerOnNotifier.value = false;
     _zego.onSignalReceived = _onSignal;
     _zego.onCommandReceived = _onCommand;
+    // v4.0.61：第三方通话（运营商来电）检测，来电即结束本通并告知 B 端
+    RbVoice.instance.onCallEvent = _onCallEvent;
     _hotline = AudioManager.isHotline(widget.number);
     _attribution = await PhoneAttribution.lookup(widget.number);
     if (_ended) return;
@@ -178,7 +181,33 @@ class _ACallScreenState extends State<ACallScreen> {
       unawaited(_beginTalking());
     } else if (type == 'hangup' || type == 'reject') {
       _finish(playBusy: !_hotline);
+    } else if (type == 'zego_carrier_end') {
+      // 对端有第三方来电，这通被对端结束
+      RbVoice.instance.logf('【第三方通话】对端因来电结束本通：${data['reason'] ?? ''}');
+      _finish(playBusy: false);
     }
+  }
+
+  /// 本机侧第三方通话事件：运营商来电 / 自己拨出的蜂窝电话 / 会话被系统收走。
+  /// 这一版没有 CallKit，被收走的麦克风拿不回来，只能立刻收尾并告知 B 端。
+  void _onCallEvent(Map<String, dynamic> ev) {
+    final String kind = (ev['kind'] ?? '').toString();
+    if (!ThirdPartyCall.mustEndOurCall(kind)) return;
+    if (_ended) return;
+    RbVoice.instance.logf('【第三方通话】A 端收到 $ev，结束本通（已接通=$_connected）');
+    unawaited(_finishByThirdParty(kind: kind));
+  }
+
+  Future<void> _finishByThirdParty({required String kind}) async {
+    if (_ended) return;
+    try {
+      await _zego.send(<String, dynamic>{
+        'type': 'zego_carrier_end',
+        'reason': ThirdPartyCall.endReason(kind),
+        'kind': kind,
+      });
+    } catch (_) {}
+    await _finish(playBusy: false);
   }
 
   void _onCommand(String action) {
@@ -321,6 +350,7 @@ class _ACallScreenState extends State<ACallScreen> {
     _zego.stopPublish();
     _zego.onSignalReceived = null;
     _zego.onCommandReceived = null;
+    RbVoice.instance.onCallEvent = null;
     _zego.logoutRoom();
     // 离开通话页恢复深色状态栏（拨号页是浅色背景）
     SystemChrome.setSystemUIOverlayStyle(SystemUiOverlayStyle.dark);

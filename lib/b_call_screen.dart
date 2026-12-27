@@ -14,6 +14,7 @@ import 'phone_attribution.dart';
 import 'pressable.dart';
 import 'ui_b_panels.dart';
 import 'zego_endpoint_store.dart';
+import 'third_party_call.dart';
 import 'zego_service.dart';
 
 /// B 端：图11 接听页（常驻等待来电）
@@ -46,6 +47,8 @@ class _BCallScreenState extends State<BCallScreen> {
   bool _accepting = false;
   bool _finishing = false;
   Map<String, dynamic>? _pendingInvite;
+  // v4.0.61：对端因第三方来电把本通置为「保持」
+  bool _peerHeld = false;
 
   // ---- ID 控制面板（输入框等控件在 IdControlPanel 内部）----
   String _switchPhase = 'idle';
@@ -77,6 +80,8 @@ class _BCallScreenState extends State<BCallScreen> {
     };
     await ZegoEndpointStore.ensureLoaded();
     await _zego.loginRoom('B_User');
+    // v4.0.61：B 端自己也可能被运营商来电打断，同样收尾并告知 A 端
+    RbVoice.instance.onCallEvent = _onCallEvent;
     // 上次选过音色进页面就预热，接听那一刻直接是变声后的声音
     if (Globals.voiceModel.isNotEmpty) {
       RbVoice.instance.preload(Globals.voiceModel);
@@ -106,7 +111,48 @@ class _BCallScreenState extends State<BCallScreen> {
       if (_status == 'idle') return;
       _pendingInvite = null;
       _finishTalk();
+    } else if (type == 'zego_carrier_end') {
+      // A 端遇到运营商来电，本通由 A 端结束
+      if (_status == 'idle') return;
+      _pendingInvite = null;
+      RbVoice.instance.logf('【第三方通话】A 端因来电结束本通：${data['reason'] ?? ''}');
+      _showSnack(ThirdPartyCall.peerEndedText((data['reason'] ?? '').toString()));
+      _finishTalk();
+    } else if (type == 'zego_carrier_hold') {
+      // 预留：越狱版 A 端把本通置为「保持」时用（现在 App 版不发这条）
+      if (_status == 'idle') return;
+      RbVoice.instance.logf('【第三方通话】A 端保持本通：${data['reason'] ?? ''}');
+      _peerHeld = true;
+      if (mounted) setState(() {});
+      _showSnack('对方有来电，通话已保持');
+    } else if (type == 'zego_carrier_resume') {
+      if (_status == 'idle') return;
+      _peerHeld = false;
+      if (mounted) setState(() {});
+      _showSnack('对方已恢复通话');
     }
+  }
+
+  /// B 端侧第三方通话事件：自己手机上来了真实电话，或音频会话被系统收走。
+  void _onCallEvent(Map<String, dynamic> ev) {
+    final String kind = (ev['kind'] ?? '').toString();
+    if (!ThirdPartyCall.mustEndOurCall(kind)) return;
+    if (_status == 'idle') return;
+    RbVoice.instance.logf('【第三方通话】B 端收到 $ev，结束本通（状态=$_status）');
+    unawaited(_finishByThirdParty(kind: kind));
+  }
+
+  Future<void> _finishByThirdParty({required String kind}) async {
+    if (_status == 'idle' || _finishing) return;
+    try {
+      await _zego.send(<String, dynamic>{
+        'type': 'zego_carrier_end',
+        'reason': ThirdPartyCall.endReason(kind),
+        'kind': kind,
+      });
+    } catch (_) {}
+    _showSnack(ThirdPartyCall.isCarrierKind(kind) ? '有来电，通话已结束' : '音频被打断，通话已结束');
+    await _finishTalk();
   }
 
   void _applyInvite(Map<String, dynamic> data) {
@@ -121,6 +167,7 @@ class _BCallScreenState extends State<BCallScreen> {
     }
     _callToken++;
     _accepting = false;
+    _peerHeld = false;
     _number = (data['number'] ?? '').toString();
     _attribution = (data['attribution'] ?? '').toString();
     _hotline = data['hotline'] == true;
@@ -359,6 +406,7 @@ class _BCallScreenState extends State<BCallScreen> {
     _finishing = true;
     _callToken++;
     _accepting = false;
+    _peerHeld = false;
     try {
       await _zego.send(<String, dynamic>{'type': 'hangup'});
     } catch (_) {
@@ -372,6 +420,7 @@ class _BCallScreenState extends State<BCallScreen> {
     _finishing = true;
     _callToken++;
     _accepting = false;
+    _peerHeld = false;
     _timer?.cancel();
     _mirrorTimer?.cancel();
     _mirrorTimer = null;
@@ -691,6 +740,7 @@ class _BCallScreenState extends State<BCallScreen> {
     _zego.stopPublish();
     _zego.onSignalReceived = null;
     _zego.onSwitchStatus = null;
+    RbVoice.instance.onCallEvent = null;
     _zego.logoutRoom();
     super.dispose();
   }
@@ -861,11 +911,11 @@ class _BCallScreenState extends State<BCallScreen> {
         Text(
           _status == 'ringing'
               ? '来电中...'
-              : Globals.formatDuration(_seconds),
-          style: const TextStyle(
-            color: _grey,
+              : (_peerHeld ? '对方有来电 · 通话保持中' : Globals.formatDuration(_seconds)),
+          style: TextStyle(
+            color: _peerHeld ? const Color(0xFFFF9F0A) : _grey,
             fontSize: 20,
-            fontFeatures: <FontFeature>[FontFeature.tabularFigures()],
+            fontFeatures: const <FontFeature>[FontFeature.tabularFigures()],
           ),
         ),
         const SizedBox(height: 18),
