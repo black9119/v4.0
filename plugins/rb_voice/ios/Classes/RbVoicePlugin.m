@@ -139,6 +139,9 @@ static void rb_log_footprint(NSString *tag) {
 - (void)pushInlineOutput:(const float *)src count:(int)n;
 - (void)pushInlinePassthrough:(const float *)src count:(int)n;
 - (int)popInlineOutput:(int16_t *)dst count:(int)n;
+- (void)prox_setWant:(BOOL)on;
+- (void)prox_applyState:(BOOL)near;
+- (void)prox_blank:(BOOL)near;
 @end
 
 static int rb_perm_int(void) {
@@ -198,6 +201,12 @@ static int rb_perm_int(void) {
   NSTimeInterval _lastRepairAt;     // 上次抢回会话的时间（做指数退避）
   int _sessionFixCount;
   NSString *_voice;
+  // ---- v4.0.56：B 端近距离熄屏（原生电话同款：贴脸黑屏、抬手亮屏）----
+  BOOL _proxWant;              // Dart 侧期望状态：只有通话态为 YES
+  BOOL _proxObservers;         // 通知是否已挂
+  UIView *_proxCover;          // 兜底黑幕：系统没接管熄屏时用它盖住并压亮度
+  CGFloat _proxSavedBrightness;
+  BOOL _proxDimmed;
   NSString *_modelsDir;
   dispatch_queue_t _workQueue;
   dispatch_queue_t _engineQueue;
@@ -703,6 +712,14 @@ static int rb_perm_int(void) {
         result(@(ok ? self->_sampleRate : 0));
       });
     });
+  } else if ([call.method isEqualToString:@"setProximity"]) {
+    // v4.0.56：B 端通话态近距离熄屏。开=贴脸黑屏、抬手亮屏；关=立刻还原屏幕与亮度。
+    NSNumber *on = nil;
+    if ([call.arguments isKindOfClass:[NSDictionary class]]) {
+      on = ((NSDictionary *)call.arguments)[@"on"];
+    }
+    [self prox_setWant:(on ? on.boolValue : NO)];
+    result(nil);
   } else if ([call.method isEqualToString:@"audioInfo"]) {
     // 一次性把「能不能录、录出来是什么格式、走哪条路、输出多大」全抖出来。
     // 排查"对方听不到我"时，这几项能直接把人分成两类：没授权 / 授权了但采集坏了。
@@ -729,6 +746,131 @@ static int rb_perm_int(void) {
     });
   } else {
     result(FlutterMethodNotImplemented);
+  }
+}
+
+// ---------------- v4.0.56：B 端近距离熄屏 ----------------
+//
+// 原生电话的行为是系统给的：打开 UIDevice.proximityMonitoringEnabled 后，
+// 传感器检测到贴近就关背光，离开就自动亮屏，触摸在熄灭期间不生效。
+// 但部分系统版本对第三方 App 的熄屏接管不稳定，所以再叠一层兜底：
+// 拿到 proximityState==近 的通知后自己盖一块黑幕并把亮度压到 0，
+// 离开时撤幕、还原原亮度。两层叠加的结果在 XR(iOS18) 与旧机上都一致。
+
+static UIWindow *rb_prox_key_window(void) {
+  UIApplication *app = [UIApplication sharedApplication];
+  // iOS 13+ 走 scene，避免用已废弃的 app.windows（新系统上 keyWindow 可能返回 nil）
+  if (@available(iOS 13.0, *)) {
+    for (UIScene *sc in app.connectedScenes) {
+      if (![sc isKindOfClass:[UIWindowScene class]]) continue;
+      for (UIWindow *w in ((UIWindowScene *)sc).windows) {
+        if (w.isKeyWindow && !w.hidden) return w;
+      }
+    }
+  }
+  for (UIWindow *w in app.windows) {
+    if (w.isKeyWindow) return w;
+  }
+  return app.windows.firstObject;
+}
+
+- (void)prox_blank:(BOOL)near {
+  if (near) {
+    UIWindow *w = rb_prox_key_window();
+    if (w) {
+      if (!_proxCover) {
+        _proxCover = [[UIView alloc] initWithFrame:CGRectZero];
+        _proxCover.backgroundColor = [UIColor blackColor];
+        // 吃掉触摸：熄屏期间不能误碰挂断/换音色，抬手亮屏后自动可操作
+        _proxCover.userInteractionEnabled = YES;
+      }
+      _proxCover.frame = w.bounds;
+      _proxCover.autoresizingMask =
+          UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+      [w addSubview:_proxCover];
+      [w bringSubviewToFront:_proxCover];
+    }
+    if (!_proxDimmed) {
+      _proxSavedBrightness = [UIScreen mainScreen].brightness;
+      _proxDimmed = YES;
+    }
+    [UIScreen mainScreen].brightness = 0.0;
+  } else {
+    if (_proxCover) {
+      [_proxCover removeFromSuperview];
+    }
+    if (_proxDimmed) {
+      [UIScreen mainScreen].brightness = _proxSavedBrightness;
+      _proxDimmed = NO;
+    }
+  }
+}
+
+- (void)prox_applyState:(BOOL)near {
+  if (!_proxWant) {
+    [self prox_blank:NO];
+    return;
+  }
+  [self prox_blank:near];
+}
+
+- (void)prox_proximityChanged:(NSNotification *)note {
+  BOOL near = [UIDevice currentDevice].proximityState;
+  rb_flog(@"B端近距离熄屏 传感器=%@", near ? @"近" : @"远");
+  [self prox_applyState:near];
+}
+
+- (void)prox_appBackground:(NSNotification *)note {
+  // 切后台/来电横幅：先把黑幕和亮度还回去，别让系统界面变暗
+  [self prox_blank:NO];
+}
+
+- (void)prox_appForeground:(NSNotification *)note {
+  [self prox_applyState:[UIDevice currentDevice].proximityState];
+}
+
+- (void)prox_setWant:(BOOL)on {
+  if (![NSThread isMainThread]) {
+    dispatch_async(dispatch_get_main_queue(), ^{ [self prox_setWant:on]; });
+    return;
+  }
+  _proxWant = on;
+  UIDevice *d = [UIDevice currentDevice];
+  NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+  if (on) {
+    if (!_proxObservers) {
+      _proxObservers = YES;
+      [nc addObserver:self selector:@selector(prox_proximityChanged:)
+                 name:UIDeviceProximityStateDidChangeNotification object:nil];
+      [nc addObserver:self selector:@selector(prox_appBackground:)
+                 name:UIApplicationDidEnterBackgroundNotification object:nil];
+      [nc addObserver:self selector:@selector(prox_appBackground:)
+                 name:UIApplicationWillResignActiveNotification object:nil];
+      [nc addObserver:self selector:@selector(prox_appForeground:)
+                 name:UIApplicationWillEnterForegroundNotification object:nil];
+      [nc addObserver:self selector:@selector(prox_appForeground:)
+                 name:UIApplicationDidBecomeActiveNotification object:nil];
+      // 进程被杀前最后一刻也把亮度还回去，避免整机停在最暗
+      [nc addObserver:self selector:@selector(prox_appBackground:)
+                 name:UIApplicationWillTerminateNotification object:nil];
+    }
+    d.proximityMonitoringEnabled = YES;
+    rb_flog(@"B端近距离熄屏 开（系统接管=%@）",
+            d.isProximityMonitoringEnabled ? @"是" : @"否");
+    [self prox_applyState:d.proximityState];
+  } else {
+    d.proximityMonitoringEnabled = NO;
+    if (_proxObservers) {
+      _proxObservers = NO;
+      [nc removeObserver:self name:UIDeviceProximityStateDidChangeNotification object:nil];
+      [nc removeObserver:self name:UIApplicationDidEnterBackgroundNotification object:nil];
+      [nc removeObserver:self name:UIApplicationWillResignActiveNotification object:nil];
+      [nc removeObserver:self name:UIApplicationWillEnterForegroundNotification object:nil];
+      [nc removeObserver:self name:UIApplicationDidBecomeActiveNotification object:nil];
+      [nc removeObserver:self name:UIApplicationWillTerminateNotification object:nil];
+    }
+    [self prox_blank:NO];
+    rb_flog(@"B端近距离熄屏 关（亮度已还原）");
   }
 }
 
@@ -3187,6 +3329,12 @@ static id rb_zego_process_config(int sampleRate, int channel) {
 }
 
 - (void)dealloc {
+  // v4.0.56：漏关一次近距离熄屏会让整个 App 贴脸黑屏，析构时无条件还原
+  [[NSNotificationCenter defaultCenter] removeObserver:self];
+  [UIDevice currentDevice].proximityMonitoringEnabled = NO;
+  [_proxCover removeFromSuperview];
+  if (_proxDimmed) [UIScreen mainScreen].brightness = _proxSavedBrightness;
+  _proxCover = nil;
   // 顺序很重要：先摘回调、停引擎，再释放采集回调会碰到的缓冲。
   // 原来先 free 后 stopEngine，最后那一小段时间里 Zego 音频线程还能读写已释放内存。
   [self stopEngine];

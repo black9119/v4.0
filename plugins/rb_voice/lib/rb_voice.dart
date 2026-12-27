@@ -240,6 +240,19 @@ class RbVoice {
     } catch (_) {}
   }
 
+  /// v4.0.56：B 端近距离熄屏（原生电话同款）。
+  ///
+  /// 开：贴脸关背光、抬手自动亮屏，熄灭期间触摸不生效；
+  /// 关：立刻撤黑幕并还原原亮度。
+  /// 只在 B 端通话态调用，挂断/退出必须成对关闭，否则普通页面也会贴脸黑屏。
+  Future<void> setProximity({bool on = false}) async {
+    try {
+      await _channel.invokeMethod<void>('setProximity', <String, dynamic>{
+        'on': on,
+      });
+    } catch (_) {}
+  }
+
   /// 实时改 MeanVC2 输出增益（0.6~2.4，越界忽略）。模型默认 1.0。
   Future<void> setGain(double gain) async {
     await _hook();

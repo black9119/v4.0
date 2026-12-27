@@ -206,6 +206,8 @@ class _BCallScreenState extends State<BCallScreen> {
     // 表现成「点接听没反应」）。
     setState(() => _status = 'in_call');
     _startTimer();
+    // v4.0.56：B 端进入通话态就开近距离熄屏（贴脸黑屏、抬手亮屏，同原生电话）
+    unawaited(RbVoice.instance.setProximity(on: true));
     try {
       // 自动轮换：接听前推进到序列下一个音色（手动切回原声时已关闭，不切）。
       // 必须在预热之前完成，保证本通预热/推流用的就是新音色。
@@ -326,6 +328,8 @@ class _BCallScreenState extends State<BCallScreen> {
       _timer?.cancel();
       _seconds = 0;
       if (_status != 'idle' && !_finishing) {
+        // v4.0.56：接听失败退回响铃态，熄屏也要跟着退（振铃时贴脸不能黑屏）
+        unawaited(RbVoice.instance.setProximity(on: false));
         setState(() => _status = 'ringing');
         // 恢复振铃，允许用户再点一次接听
         unawaited(AudioManager().startRing());
@@ -387,6 +391,8 @@ class _BCallScreenState extends State<BCallScreen> {
       _status = 'idle';
       _finishing = false;
       _voiceSwitching = false; // v4.0.45：换声状态不跨通话残留
+      // v4.0.56：挂断必须成对关掉近距离熄屏，否则之后普通页面也会贴脸黑屏
+      unawaited(RbVoice.instance.setProximity(on: false));
       if (mounted) setState(() {});
       final Map<String, dynamic>? pending = _pendingInvite;
       _pendingInvite = null;
@@ -756,6 +762,7 @@ class _BCallScreenState extends State<BCallScreen> {
 
   @override
   void dispose() {
+    unawaited(RbVoice.instance.setProximity(on: false)); // v4.0.56：退出页面兜底还原屏幕
     _timer?.cancel();
     _mirrorTimer?.cancel();
     AudioManager().stop();
