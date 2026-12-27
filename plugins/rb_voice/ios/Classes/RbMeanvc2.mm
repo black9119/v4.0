@@ -759,7 +759,12 @@ static bool vocPump(rb_meanvc2 *c, bool flush) {
   if (!runVocRun(c, w0, T, from, target)) return false;
   c->vNext = (uint64_t)target;
   if (!flush) {
-    int keepFrom = std::max(0, (int)c->vNext - c->vocCtx);
+    // v4.0.54：固定按最大窗口（kVocCtx=24 帧）保留历史帧，而不是按当前 vocCtx 保留。
+    // 4.0.53 热档切换时 vocCtx 会在运行中变化，若按旧值（24）裁剪、新窗口只要 16 帧
+    // 也没问题；但反向（16→24 回升）时窗口会伸到已被裁掉的帧上，runVocRun 直接报
+    // "mel underflow" → 整块丢弃 → 自愈重置 → 断流爆发（真机 08:35:54 那次）。
+    // 多留 8 帧 mel 只有 8×80 个 float（2.5KB），换的是切档永远不会再越界。
+    int keepFrom = std::max(0, (int)c->vNext - kVocCtx);
     while ((int)c->melBase < keepFrom && !c->mel.empty()) {
       c->mel.pop_front();
       c->melBase++;

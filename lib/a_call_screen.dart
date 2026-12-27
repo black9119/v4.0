@@ -37,8 +37,10 @@ class _ACallScreenState extends State<ACallScreen> {
   // 禁用态（正在呼叫…时「添加通话 / FaceTime」）：按原图实测透明度，文字约 20% 白、图标约 5% 白
   static const Color _dimText = Color(0x33FFFFFF);
   static const Color _dimIcon = Color(0x0EFFFFFF);
-  // 激活态（静音 / 免提已开）
-  static const Color _activeGreen = Color(0xFF34C759);
+  // 激活态（静音 / 免提已开）：v4.0.54 按用户提供的 iOS 12 原生通话页截图改。
+  // 原生里激活不是"绿图标"，而是「纯白实心圆 + 黑色图标」（截图实测：白圆 253×252px
+  // @3x = 84.33pt，喇叭图标 109×88px = 36.33×29.33pt，图标中心比圆心偏 (-1,-1)px）。
+  static const Color _activeIcon = Color(0xFF000000);
 
   // ===== A 端通话页图标：全部从 iOS 12 原生截图（1242×2208 @3x）逐像素抠出，形状/大小/位置 100% 一致 =====
   // 按钮圆底图（255×255px → 85pt，已把原位置图标抹掉，直接叠在 call_bg.png 上）
@@ -61,6 +63,7 @@ class _ACallScreenState extends State<ACallScreen> {
   static const String _icHandset = 'assets/ui/icons/ic_handset.png'; // 挂断（实心听筒）
 
   static const double _btnCircle = 85; // 原图按钮圆 255px / 3
+  static const double _btnActiveCircle = 253 / 3.0; // 激活态白圆 253px / 3 = 84.33pt
   static const double _hangUpCircle = 82.2; // 原图挂断圆 246.5px / 3
   static const double _btnLabelSize = 16; // 原图按钮文字字高 45px → 16pt
   static const double _btnLabelGap = 4.6; // 圆底到文字框
@@ -88,6 +91,7 @@ class _ACallScreenState extends State<ACallScreen> {
 
   Future<void> _startCall() async {
     Globals.speakerOn = false; // 新一通默认听筒
+    Globals.speakerOnNotifier.value = false;
     _zego.onSignalReceived = _onSignal;
     _zego.onCommandReceived = _onCommand;
     _hotline = AudioManager.isHotline(widget.number);
@@ -406,8 +410,14 @@ class _ACallScreenState extends State<ACallScreen> {
               _actionBtn(_bgR1C2, _icKeypad, 30.67, 31.0, '拨号键盘', () {
                 setState(() => _showKeypad = true);
               }, dx: 0.2, dy: -0.3),
-              _actionBtn(_bgR1C3, _icSpeaker, 38.67, 32.0, '免提', _toggleSpeaker,
-                  active: Globals.speakerOn, dx: -0.5, dy: -0.5),
+              // v4.0.54：免提键跟随"真实路由"重建（点完后原生回读，见 ZegoService.setSpeaker），
+              // 而不是只按点击意图画，杜绝"界面已变绿、实际还在听筒"的显示错位。
+              ValueListenableBuilder<bool>(
+                valueListenable: Globals.speakerOnNotifier,
+                builder: (BuildContext ctx, bool speakerOn, Widget? _) => _actionBtn(
+                    _bgR1C3, _icSpeaker, 38.67, 32.0, '免提', _toggleSpeaker,
+                    active: speakerOn, dx: -0.5, dy: -0.5),
+              ),
             ],
           ),
           const SizedBox(height: 19.5),
@@ -460,13 +470,29 @@ class _ACallScreenState extends State<ACallScreen> {
             child: Stack(
               alignment: Alignment.center,
               children: <Widget>[
-                Positioned.fill(
-                  child: Image.asset(
-                    bg,
-                    fit: BoxFit.fill,
-                    filterQuality: FilterQuality.high,
+                // v4.0.54：激活态换「纯白实心圆 + 黑图标」（对齐用户给的 iOS 12 原生截图），
+                // 白圆按 253px/3=84.33pt 画，比 85pt 的按钮框每边内缩 0.33pt，正好落在原图像素上。
+                if (active)
+                  Positioned.fill(
+                    child: Padding(
+                      padding:
+                          const EdgeInsets.all((_btnCircle - _btnActiveCircle) / 2),
+                      child: const DecoratedBox(
+                        decoration: BoxDecoration(
+                          color: Colors.white,
+                          shape: BoxShape.circle,
+                        ),
+                      ),
+                    ),
+                  )
+                else
+                  Positioned.fill(
+                    child: Image.asset(
+                      bg,
+                      fit: BoxFit.fill,
+                      filterQuality: FilterQuality.high,
+                    ),
                   ),
-                ),
                 Transform.translate(
                   offset: Offset(dx, dy),
                   child: Image.asset(
@@ -475,7 +501,7 @@ class _ACallScreenState extends State<ACallScreen> {
                     height: iconH,
                     color: !enabled
                         ? _dimIcon
-                        : (active ? _activeGreen : Colors.white),
+                        : (active ? _activeIcon : Colors.white),
                     colorBlendMode: BlendMode.srcIn,
                     filterQuality: FilterQuality.high,
                   ),

@@ -586,6 +586,7 @@ class ZegoService {
       await ZegoExpressEngine.instance.stopPublishingStream();
       // v40：每一通结束都把免提复位到听筒，免得下一通无声外放
       Globals.speakerOn = false;
+      Globals.speakerOnNotifier.value = false;
       try {
         await ZegoExpressEngine.instance.setAudioRouteToSpeaker(false);
       } catch (_) {}
@@ -882,24 +883,59 @@ class ZegoService {
   /// 压过插件自己会话里的 override=None（否则只调 Zego 在本 App 里不生效）。
   Future<void> setSpeaker(bool on) async {
     Globals.speakerOn = on;
-    try {
-      await ZegoExpressEngine.instance.setAudioRouteToSpeaker(on);
-    } catch (e) {
-      debugPrint('[Zego] setAudioRouteToSpeaker 失败: $e');
-    }
+    Globals.speakerOnNotifier.value = on;
     bool ok = false;
-    try {
-      ok = await RbVoice.instance.setSpeaker(on);
-    } catch (e) {
-      debugPrint('[RbVoice] setSpeaker 失败: $e');
-    }
     String route = '';
-    try {
-      final Map<String, dynamic> info = await RbVoice.instance.audioInfo();
-      route = (info['route'] ?? '').toString();
-    } catch (_) {}
+    bool matches = true;
+    // v4.0.54：点完免提必须"回读真实路由"，不能只按意图写界面。
+    // A 端 4.0.53 真机日志（iPhone 7 / iOS 12.5.7）里，08:33:57 点开免提时
+    // 原生返回 failed、界面已经变成"开"，实际还挂在听筒上；31ms 后系统自己
+    // 才切到 Speaker。挂断瞬间也出现过一次界面(听筒)/实际(Speaker)错位。
+    // 现在：设一次 → 读 currentRoute 判定 → 不符就再压一次 override（第一下
+    // 常被音频会话切换吃掉）→ 仍不符就把 UI 拉回真实状态。
+    for (int attempt = 0; attempt < 2; attempt++) {
+      try {
+        await ZegoExpressEngine.instance.setAudioRouteToSpeaker(on);
+      } catch (e) {
+        debugPrint('[Zego] setAudioRouteToSpeaker 失败: $e');
+      }
+      try {
+        ok = await RbVoice.instance.setSpeaker(on);
+      } catch (e) {
+        debugPrint('[RbVoice] setSpeaker 失败: $e');
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 120));
+      try {
+        final Map<String, dynamic> info = await RbVoice.instance.audioInfo();
+        route = (info['route'] ?? '').toString();
+      } catch (_) {}
+      final String r = route.toLowerCase();
+      final bool isReceiver = r.contains('receiver');
+      final bool isLoud =
+          r.contains('speaker') || r.contains('bluetooth') || r.contains('headphone') ||
+              r.contains('headset') || r.contains('airplay') || r.contains('usbaudio');
+      if (r.isEmpty) {
+        matches = true; // 读不到就当它生效，不去和系统抢
+      } else if (on) {
+        matches = !isReceiver; // 免提意图：只要不在听筒就算成功（蓝牙/耳机也算外放侧）
+      } else {
+        matches = isReceiver || isLoud; // 关免提意图：回到听筒即可
+      }
+      if (matches) break;
+      RbVoice.instance.logf(
+          '免提回读不符（第 ${attempt + 1} 次）：意图=${on ? "开" : "关"} 原生=${ok ? "ok" : "failed"} 路由=$route，再压一次');
+    }
+    // 按真实路由回写界面状态（读不到路由时保留用户意图）
+    if (!matches && route.isNotEmpty) {
+      final bool actualOn = !route.toLowerCase().contains('receiver');
+      Globals.speakerOn = actualOn;
+      Globals.speakerOnNotifier.value = actualOn;
+    } else {
+      Globals.speakerOnNotifier.value = on;
+    }
     final String msg =
-        '免提 ${on ? "开" : "关"} 原生=${ok ? "ok" : "failed"} 路由=$route';
+        '免提 ${on ? "开" : "关"} 原生=${ok ? "ok" : "failed"} 路由=$route '
+        '回读=${matches ? "一致" : "不一致(界面已按真实路由回写)"}';
     RbVoice.instance.logf(msg);
     debugPrint('[Audio] $msg');
   }

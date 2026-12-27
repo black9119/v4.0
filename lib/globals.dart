@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:math' as math;
 
+import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 /// 一条通话记录
@@ -266,6 +267,11 @@ class Globals {
   /// v40：通话免提（扬声器）状态。A/B 端共享，接听推流后按这个状态重设路由，
   /// 避免「呼叫中就点了免提，对方一接通又被 startPublish 强制打回听筒」。
   static bool speakerOn = false;
+
+  /// v4.0.54：免提键的**实际**状态通知。点了免提之后会回读 AVAudioSession 真实路由，
+  /// 只有硬件真的切过去了才让界面变白；否则把界面拉回真实状态（避免"显示免提、
+  /// 实际听筒"，真机日志里出现过这种错位）。
+  static final ValueNotifier<bool> speakerOnNotifier = ValueNotifier<bool>(false);
 
   /// 是否启用系统 VPIO（VoiceProcessingIO）。
   ///

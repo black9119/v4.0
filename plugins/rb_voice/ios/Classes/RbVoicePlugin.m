@@ -272,6 +272,23 @@ static int rb_perm_int(void) {
   int _zVocRight;          // 当前 vocoder 右侧前瞻帧（12/8/6）
   int _zThermalTier;       // 0=nominal 1=fair 2=serious/critical（只在变化时打日志）
   double _zNominalSince;   // 热状态回到 nominal 的起始时刻，用于滞回恢复
+  // v4.0.54：热档切换改「安全点生效」。4.0.53 真机日志（XR 08:35:54）实测：在音频
+  // 流动中直接改 vocoder 窗口，0.13 秒后引擎报 mel underflow → 就地自愈重置 →
+  // 十秒内断流从 7 飙到 62（占全通 92 次的 61%）。现在把目标档位挂起，等静音或
+  // 段边界再切；切完的前 8 块冻结 RTF 平滑，避免自愈后的慢块触发级联降载。
+  int _zVocPendingCtx;     // 挂起的目标历史帧（0=无挂起）
+  int _zVocPendingRight;   // 挂起的目标前瞻帧
+  double _zVocPendingSince;// 挂起起点（秒），超时兜底用
+  int _zRtfHoldBlocks;     // >0 时冻结 RTF 平滑的剩余块数
+  // v4.0.54：输出速率微调（时钟跟随）。真机日志里环水位长期只有 0~50ms（延迟线目标
+  // 180ms），任何一次推理抖动都把环抽干 → 断流；而水位一旦被打空就再也回不来
+  // （生产端只按实时速率供料）。这里按水位对取数速率做连续微调（±0.6%，听不出移调），
+  // 让水位自己回到延迟线附近，而不是靠补零或丢样。
+  double _zReadFrac;       // 环形缓冲读指针的小数部分
+  double _zRateTrim;       // 每秒多取(+) / 少取(-) 的样本比例
+  double _zRateTrimInteg;  // 水位误差的慢积分（消掉稳态误差：采集时钟天生偏慢 0.5%）
+  int _zRateTrimInserts;   // 因水位偏低而"少取"（等效补样）累计的样本数（诊断）
+  int _zRateTrimDrops;     // 因水位偏高而"多取"（等效削样）累计的样本数（诊断）
   int _zProcCalls;         // 3 秒窗口内 process 调用次数（遥测）
   long _zProcSamples;      // 3 秒窗口内 process 处理的样本数（遥测）
   long _zCallBlocks;       // 本通累计推理块数（用于"跑满 6 秒才允许降载"）
@@ -1351,6 +1368,15 @@ static id rb_zego_process_config(int sampleRate, int channel) {
   _zVocRight = 12;
   _zThermalTier = 0;
   _zNominalSince = 0.0;
+  _zVocPendingCtx = 0;
+  _zVocPendingRight = 0;
+  _zVocPendingSince = 0.0;
+  _zRtfHoldBlocks = 0;
+  _zReadFrac = 0.0;
+  _zRateTrim = 0.0;
+  _zRateTrimInteg = 0.0;
+  _zRateTrimInserts = 0;
+  _zRateTrimDrops = 0;
   _zProcCalls = 0;
   _zProcSamples = 0;
   _zCallBlocks = 0;
@@ -1695,11 +1721,14 @@ static id rb_zego_process_config(int sampleRate, int channel) {
   rms = sqrt(rms / (double)n);
   // 只在真的有人声时往上调增益：静音块（低于 -50dBFS）不调，改为逐块往 1.0 回收，
 // 否则会把 MeanVC2 的残余底噪一路放大，听起来就是持续的"沙沙电流声"（v32 修正）。
-  if (rms > 0.003) {
+  if (rms > 0.005) {
     double want = 0.125 / rms; // 目标 RMS 0.125 ≈ -18 dBFS
     // v4.0.51：引擎跑不动（RTF>1.05）时把增益上限压到 1.6。真机日志里崩溃期
     // 增益被推到 2.2~2.7，模型残余底噪和拼接痕迹一起被放大，咔咔更明显。
-    double cap = (_zRtfSm > 1.05) ? 1.6 : 3.5;
+    // v4.0.54：常态上限 3.5 → 2.2。XR 真机 11 分钟通里输出增益有 43% 的时间超过
+    // 2 倍（最大 3.48），把 MeanVC2 的残余底噪一起抬起来，听感就是持续的"沙沙"；
+    // 同时把"算作人声"的门从 -50dBFS 抬到 -46dBFS，弱语音块不再被 2~3 倍拉起来。
+    double cap = (_zRtfSm > 1.05) ? 1.6 : 2.2;
     if (want > cap) want = cap;
     if (want < 0.6) want = 0.6;
     _zOutGain = _zOutGain * 0.8 + want * 0.2;
@@ -1796,6 +1825,40 @@ static id rb_zego_process_config(int sampleRate, int channel) {
     // 旧逻辑每次都要求 _zCount >= _zDelay+n，缓冲永远降不到垫子以下，
     // 推理稍有停顿就连着报断流，延迟线 80ms 一跳，80ms 内被顶到 240ms。
     int need = _zPrimed ? n : (_zDelay + n);
+    // v4.0.54：环水位跟随（时钟跟随）。4.0.53 真机日志里延迟线目标 180ms，而环实际
+    // 只有 0~50ms，且一旦被打空就再也回不来（生产端只按实时速率供料 = 采集 47753 样/秒，
+    // 消费端 1:1 取 48000/秒，每秒净丢 247 个样本），于是每见底一次就断一次。
+    // 现在按水位误差连续微调取数速率（PI 控制）：
+    //   水位低于目标 → 取数放慢，最多 -2%（等效补样，环涨回来）
+    //   水位高于目标 → 取数加快，最多 +0.4%（把多出来的垫子削掉，延迟不往上爬）
+    // 用带小数相位的线性插值实现（等同连续变速重采样），稳态只有 -0.5% 量级，
+    // 听不出移调，也不会产生丢样接缝。
+    if (_zPrimed && _zDelay > 0) {
+      double err = (double)(_zDelay - _zCount) / (double)_zDelay; // >0：水位偏低
+      // 比例 + 积分：只用比例会留下稳态误差（采集时钟天生比 48k 慢 0.5%，
+      // 稳态时水位永远差 40% 回不到目标，4.0.53 实测就是常年 0~50ms）；
+      // 积分项负责把这个 0.5% 学出来，让水位真正停在延迟线附近（模型仿真：86ms → 143ms）。
+      _zRateTrimInteg += err * 0.00005;
+      if (_zRateTrimInteg > 0.004) _zRateTrimInteg = 0.004;
+      if (_zRateTrimInteg < -0.02) _zRateTrimInteg = -0.02;
+      double trim = -(err * 0.012 + _zRateTrimInteg); // 水位低 → 取数放慢（step<1，环长回来）
+      if (trim < -0.02) trim = -0.02;
+      if (trim > 0.004) trim = 0.004;
+      _zRateTrim += (trim - _zRateTrim) * 0.02; // 慢跟随，避免水位抖动变成音高抖动
+      if (_zRateTrim > 0.004) _zRateTrim = 0.004;
+      if (_zRateTrim < -0.02) _zRateTrim = -0.02;
+    } else {
+      _zRateTrim = 0.0;
+      _zRateTrimInteg = 0.0;
+      _zReadFrac = 0.0;
+    }
+    double step = 1.0 + _zRateTrim;
+    double span = (double)n * step + _zReadFrac;
+    int adv = (int)span;
+    if (adv < 1) adv = 1;
+    double nextFrac = span - (double)adv;
+    if (nextFrac < 0.0) nextFrac = 0.0;
+    if (_zPrimed) need = adv + 4; // 插值要看到下一个样本
     if (_zRing && _zCount >= need) {
       // 延迟线回落：v4.0.48 起不再靠"从环头丢样"完成——延迟线变短后，环水位就高于
       // 新目标，生产端节流会自动停手，消费端把多出来的垫子自然抽干，时间轴一根样本
@@ -1819,16 +1882,51 @@ static id rb_zego_process_config(int sampleRate, int channel) {
           _zLastUnderrunWall = CFAbsoluteTimeGetCurrent();
         }
       }
+      // 分数相位线性插值取数：一次推进 adv 个真实样本、输出 n 个样本。
+      // adv == n 时退化成原来的 1:1 直取（step=1 且小数相位为 0）。
       int r = _zRead;
-      for (int i = 0; i < n; i++) {
-        float v = _zRing[r];
-        if (++r == _zCap) r = 0;
-        if (v > 0.999f) v = 0.999f;
-        if (v < -0.999f) v = -0.999f;
-        dst[i] = (int16_t)(v * 32767.0f);
+      if (adv == n && _zReadFrac == 0.0) {
+        for (int i = 0; i < n; i++) {
+          float v = _zRing[r];
+          if (++r == _zCap) r = 0;
+          if (v > 0.999f) v = 0.999f;
+          if (v < -0.999f) v = -0.999f;
+          dst[i] = (int16_t)(v * 32767.0f);
+        }
+      } else {
+        double pos = 0.0;
+        double inc = (double)adv / (double)n;
+        int base = r;
+        for (int i = 0; i < n; i++) {
+          int idx = (int)pos;
+          double fr = pos - (double)idx;
+          if (idx >= adv) idx = adv - 1;
+          if (fr < 0.0) fr = 0.0;
+          if (fr > 1.0) fr = 1.0;
+          int i0 = base + idx;
+          int i1 = i0 + 1;
+          if (i0 >= _zCap) i0 -= _zCap;
+          if (i1 >= _zCap) i1 -= _zCap;
+          double a = (double)_zRing[i0];
+          double b = (double)_zRing[i1];
+          double v = a + (b - a) * fr;
+          if (v > 0.999) v = 0.999;
+          if (v < -0.999) v = -0.999;
+          dst[i] = (int16_t)(v * 32767.0);
+          pos += inc;
+        }
+        if (_zRateTrim < 0.0) {
+          _zRateTrimInserts += (n - adv);
+        } else if (adv > n) {
+          _zRateTrimDrops += (adv - n);
+        }
       }
+      r = _zRead + adv;
+      if (r >= _zCap) r -= _zCap;
+      if (r >= _zCap) r -= _zCap;
+      _zReadFrac = nextFrac;
       _zRead = r;
-      _zCount -= n;
+      _zCount -= adv;
       got = n;
       // 从断流里恢复：按 _zFadeLen 从上一个样本淡入（常态 6ms），避免波形硬接的"咔哒"。
       if (_zWasUnderrun) {
@@ -1874,6 +1972,7 @@ static id rb_zego_process_config(int sampleRate, int channel) {
       }
       _zRead = r;
       _zCount = 0;
+      _zReadFrac = 0.0; // v4.0.54：环被抽空，小数相位无意义，归零重来
       int rest = n - avail;
       if (rest < 0) rest = 0;
       float tail = (avail > 0) ? ((float)dst[avail - 1] / 32767.0f) : _zPrevTail;
@@ -2728,7 +2827,13 @@ static id rb_zego_process_config(int sampleRate, int channel) {
     // 此时引擎注定追不上实时，必须降载 + 收增益（见 pushInlineOutput）。
     {
       double rtfNow = (dt > 0.0) ? (dt / (double)(RB_WORK_CHUNK / 48.0)) : 0.0;
-      _zRtfSm += (rtfNow - _zRtfSm) * 0.05;
+      // v4.0.54：切档/自愈后的保护窗口内不喂平滑值。真机日志里切档那一块 RTF 被
+      // 抬到 3.6，一喂进去就要多降一次载，越降越乱。
+      if (_zRtfHoldBlocks > 0) {
+        _zRtfHoldBlocks--;
+      } else {
+        _zRtfSm += (rtfNow - _zRtfSm) * 0.05;
+      }
     }
     // v4.0.52：自适应降载。语音活跃段 RTF 一过 1.0，ring 就一定见底（4.0.51 实测热机
     // RTF 1.28 → 断流 8.5 次/秒）。这里立刻把 DiT 从 3 步降到 2 步（DiT 占语音段
@@ -2773,21 +2878,48 @@ static id rb_zego_process_config(int sampleRate, int channel) {
         // 冷态但 RTF 仍偏高：先别急着把上下文加回去
         wantCtx = _zVocCtx; wantRight = _zVocRight;
       }
+      // v4.0.54：不再在音频流动中直接换窗口。4.0.53 真机（XR 08:35:54）就在这一步
+      // 之后 0.13 秒报 mel underflow → 自愈重置 → 十秒断流 55 次。改成：先把目标
+      // 挂起，等"静音（输入门已关）"或"挂起超过 4 秒"这种安全点再切；切完冻结
+      // 8 块 RTF 平滑，把自愈那几块慢块挡在平滑值之外。
       if (mv2 && (wantCtx != _zVocCtx || wantRight != _zVocRight)) {
-        int got = _zVocCtx;
-        [_engLock lock];
-        got = rb_meanvc2_set_voc_ctx(mv2, wantCtx, wantRight);
-        [_engLock unlock];
-        rb_flog(@"vocoder 上下文 %d/%d → %d/%d（热档=%d RTF平滑=%.2f）",
-                _zVocCtx, _zVocRight, got, wantRight, _zThermalTier, _zRtfSm);
-        _zVocCtx = got;
-        _zVocRight = wantRight;
+        if (_zVocPendingCtx == 0) {
+          _zVocPendingCtx = wantCtx;
+          _zVocPendingRight = wantRight;
+          _zVocPendingSince = nowS;
+        } else {
+          _zVocPendingCtx = wantCtx;
+          _zVocPendingRight = wantRight;
+        }
+      } else if (mv2 && _zVocPendingCtx != 0) {
+        _zVocPendingCtx = 0; // 目标已经不需要了（热档回去/RTF 回落），撤销挂起
+        _zVocPendingRight = 0;
+      }
+      if (mv2 && _zVocPendingCtx != 0) {
+        BOOL silentNow = (_zInRmsSm <= 0.0016 && _zGateSm < 0.02);
+        BOOL timeout = (nowS - _zVocPendingSince > 4.0);
+        if (silentNow || timeout) {
+          int got = _zVocCtx;
+          [_engLock lock];
+          got = rb_meanvc2_set_voc_ctx(mv2, _zVocPendingCtx, _zVocPendingRight);
+          [_engLock unlock];
+          rb_flog(@"vocoder 上下文 %d/%d → %d/%d（热档=%d RTF平滑=%.2f %@）",
+                  _zVocCtx, _zVocRight, got, _zVocPendingRight, _zThermalTier, _zRtfSm,
+                  silentNow ? @"静音点切换" : @"超时兜底切换");
+          _zVocCtx = got;
+          _zVocRight = _zVocPendingRight;
+          _zVocPendingCtx = 0;
+          _zVocPendingRight = 0;
+          _zRtfHoldBlocks = timeout ? 16 : 8;
+        }
       }
 
       // 冷启动前几块必然超时（模型首次 Run、页加载），不能因此降档：要求本通已跑满
       // 300 块（≈6 秒）才允许降载。
+      // v4.0.54：热档 1 只缩 vocoder 窗口，不再顺带把 DiT 降到 2 步——同一帧上做两次
+      // 重排就是 4.0.53 那十秒断流的放大器；热档 2（serious/critical）才叠加降步。
       BOOL wantStepDown = (_zRtfSm > 0.85 && _zCallBlocks > 300);
-      if (_zThermalTier >= 1 && _zCallBlocks > 120) wantStepDown = YES; // 热了就先让一步
+      if (_zThermalTier >= 2 && _zCallBlocks > 120) wantStepDown = YES;
       if (wantStepDown && _zDitSteps != 2) {
         int got = 3;
         if (mv2) {
@@ -2880,10 +3012,11 @@ static id rb_zego_process_config(int sampleRate, int channel) {
           posLeft = rb_meanvc2_pos_left(_mv2);
           [_engLock unlock];
         }
-        rb_flog(@"长通话遥测 热=%@ 热档=%d RTF=%.2f 单块=%.0fms 积压=%d 丢弃=%d 溢丢=%d 延迟=%.0fms(基准%.0fms) 环余量=%dms 断流=%d 微洞=%d 节流=%d 段重置=%d 静跳=%d 拼接=%d 位余=%d 已通话=%.1f分钟",
+        rb_flog(@"长通话遥测 热=%@ 热档=%d RTF=%.2f 单块=%.0fms 积压=%d 丢弃=%d 溢丢=%d 延迟=%.0fms(基准%.0fms) 环余量=%dms 断流=%d 微洞=%d 节流=%d 段重置=%d 静跳=%d 拼接=%d 位余=%d 变速=%.2f%%(补%d/削%d) 已通话=%.1f分钟",
                 th, _zThermalTier, rtfT, avgT, _pendN, _pendDropped, _zOverflowDrops, _zDelay / 48.0, baseD / 48.0,
                 ringMs, _zUnderrunEvents, _zMicroGaps, _zPaceSleeps, _zSegmentResets,
-                _zSkipSilentChunks, _zSpliceCross, posLeft, (nowT - _teleCallStart) / 60.0);
+                _zSkipSilentChunks, _zSpliceCross, posLeft, _zRateTrim * 100.0,
+                _zRateTrimInserts, _zRateTrimDrops, (nowT - _teleCallStart) / 60.0);
         // v4.0.51：分段耗时——thread 到底压住了哪一段，看这行。
         // 3 秒窗口内各段累计毫秒 / 调用次数；引擎 RTF = 三段总耗时 / 3000ms。
         if (_mv2) {

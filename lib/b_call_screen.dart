@@ -57,6 +57,7 @@ class _BCallScreenState extends State<BCallScreen> {
 
   Future<void> _init() async {
     Globals.speakerOn = false; // v40：每次进来默认听筒
+    Globals.speakerOnNotifier.value = false;
     // B 端已去掉「免提」「耳返」按钮：免提只在 A 端操作；耳返常关避免外放啸叫。
     Globals.sidetoneEnabled = false;
     _zego.onSignalReceived = _onSignal;
