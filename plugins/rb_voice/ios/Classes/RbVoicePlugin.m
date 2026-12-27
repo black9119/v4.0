@@ -263,7 +263,7 @@ static int rb_perm_int(void) {
   int _zSeamFade;          // 断流恢复的等功率交叉长度（1920=40ms；原来 288=6ms 线性）
   double _zLastUnderrunWall; // 最近一次真断流的时刻（秒），2 秒内把输出增益压回 1.0
   int _zDitSteps;          // 当前 DiT 采样步数（3=常态 / 2=降载档）
-  double _zLowRtfSince;    // RTF 持续低于 0.78 的起始时刻，用于恢复 3 步
+  double _zLowRtfSince;    // v4.0.55 起 DiT 固定 2 步，此变量已不再使用（保留仅作兼容）
   // v4.0.53：热降频对策。真机 10 分钟通话（XR/A12）15:38:57 起 thermalState
   // nominal→fair，单块 13ms→20ms（dit 34.8ms / voc 53.1ms），RTF 0.55→1.05，
   // 延迟顶格 280ms、断流 182 次。软件层唯一的办法是把稳态算力压到热预算以下：
@@ -1362,7 +1362,11 @@ static id rb_zego_process_config(int sampleRate, int channel) {
   _zSecLastAt = 0;
   _zSeamFade = 1920;
   _zLastUnderrunWall = 0.0;
-  _zDitSteps = 3;
+  // v4.0.55：DiT 常态降到 2 步（原来是 3 步，只在 RTF>0.85 或热档 ≥2 时才降）。
+  // 离线实测（用户原声 8s、120ms 预设）：3 步 24.8s → 2 步 15.9s（-36% 算力），
+  // 输出 log-mel 平均差 0.57dB、高频占比 -12%、底噪不变。用这点细节换热预算，
+  // 换来 fair 下 RTF 从 1.05 压回 0.6 区间，从源头少触发降频与断流。
+  _zDitSteps = 2;
   _zLowRtfSince = 0.0;
   _zVocCtx = 24;
   _zVocRight = 12;
@@ -2874,8 +2878,14 @@ static id rb_zego_process_config(int sampleRate, int channel) {
         wantCtx = 16; wantRight = 8;
       } else if (_zThermalTier >= 2) {
         wantCtx = 12; wantRight = 6;
-      } else if (_zRtfSm > 0.72) {
-        // 冷态但 RTF 仍偏高：先别急着把上下文加回去
+      }
+      // v4.0.55：DiT 已固定 2 步（没有降步余量了），RTF 兜底只剩 vocoder 档位：
+      // RTF 一直 >0.85 就在当前档上再降一级（24/12→16/8→12/6）。
+      if (_zRtfSm > 0.85 && _zCallBlocks > 300) {
+        if (wantCtx > 16) { wantCtx = 16; wantRight = 8; }
+        else if (wantCtx > 12) { wantCtx = 12; wantRight = 6; }
+      } else if (_zThermalTier == 0 && _zRtfSm > 0.72 && wantCtx > _zVocCtx) {
+        // 冷态但 RTF 偏高（0.72~0.85）：先别急着把上下文加回去，维持现状
         wantCtx = _zVocCtx; wantRight = _zVocRight;
       }
       // v4.0.54：不再在音频流动中直接换窗口。4.0.53 真机（XR 08:35:54）就在这一步
@@ -2914,40 +2924,9 @@ static id rb_zego_process_config(int sampleRate, int channel) {
         }
       }
 
-      // 冷启动前几块必然超时（模型首次 Run、页加载），不能因此降档：要求本通已跑满
-      // 300 块（≈6 秒）才允许降载。
-      // v4.0.54：热档 1 只缩 vocoder 窗口，不再顺带把 DiT 降到 2 步——同一帧上做两次
-      // 重排就是 4.0.53 那十秒断流的放大器；热档 2（serious/critical）才叠加降步。
-      BOOL wantStepDown = (_zRtfSm > 0.85 && _zCallBlocks > 300);
-      if (_zThermalTier >= 2 && _zCallBlocks > 120) wantStepDown = YES;
-      if (wantStepDown && _zDitSteps != 2) {
-        int got = 3;
-        if (mv2) {
-          [_engLock lock];
-          got = rb_meanvc2_set_steps(mv2, 2);
-          [_engLock unlock];
-        }
-        _zDitSteps = got;
-        _zLowRtfSince = 0.0;
-        rb_flog(@"降载：RTF平滑=%.2f 热档=%d，DiT 降到 %d 步（优先保实时）",
-                _zRtfSm, _zThermalTier, got);
-      } else if (_zDitSteps == 2 && _zThermalTier == 0 && _zRtfSm < 0.78) {
-        if (_zLowRtfSince <= 0.0) {
-          _zLowRtfSince = nowS;
-        } else if (nowS - _zLowRtfSince > 10.0) {
-          int got = 2;
-          if (mv2) {
-            [_engLock lock];
-            got = rb_meanvc2_set_steps(mv2, 3);
-            [_engLock unlock];
-          }
-          _zDitSteps = got;
-          _zLowRtfSince = 0.0;
-          rb_flog(@"降载：RTF平滑=%.2f<0.78 持续10s，DiT 恢复 %d 步（优先保音质）", _zRtfSm, got);
-        }
-      } else {
-        _zLowRtfSince = 0.0;
-      }
+      // v4.0.55：DiT 步数不再自适应（常态就是 2 步），这段"降步 / 10 秒后自动回升 3 步"
+      // 整体删除。原因是：常态 2 步之后，回升分支会不停把步数切回 3 步、热了再切回 2 步，
+      // 每切一次都是引擎一次重排 —— 4.0.53 那十秒断流就是这么放大的。固定档位 = 零切换。
     }
     // v4.0.52 遥测：每块的样本数与调用次数，下次真机日志一眼就能看出
     // "引擎每秒被喂了几块、每块多大"，不用再靠推理。

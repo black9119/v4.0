@@ -62,8 +62,7 @@ class _SpeakerBtn extends StatelessWidget {
 }
 
 void main() {
-  final TestWidgetsFlutterBinding binding =
-      TestWidgetsFlutterBinding.ensureInitialized();
+  TestWidgetsFlutterBinding.ensureInitialized();
 
   testWidgets('免提激活态几何', (tester) async {
     await tester.runAsync(() async {
