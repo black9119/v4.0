@@ -312,12 +312,15 @@ class ZegoService {
       _startLevelMonitor();
       // 走听筒了，音量给满（听筒比扬声器轻 10dB 以上，80 会嫌小）
       // Zego 拉流音量范围 0~200（100 只是默认值，不是上限）。
-      // 4.0.38：A 端 200→140，给喇叭留线性区，避免满幅失真使系统 AEC 失效而免提啸叫；
-      // B 端保持 100。
-      final int playVolume = _userId == 'A_User' ? 140 : 100;
+      // 4.0.38：A 端 200→140，给喇叭留线性区，避免满幅失真使系统 AEC 失效而免提啸叫。
+      // 4.0.58：B 端 100→200。B 端已经去掉免提键、恒走听筒（日志里 路由=Receiver），
+      // 听筒比扬声器轻 10dB 以上，100 就是"能听见但很小"；听筒外放不存在啸叫回路，
+      // 所以这里可以给满。Zego 拉流音量 0~200，200 = 2 倍（+6dB）。
+      final int playVolume = _userId == 'A_User' ? 140 : 200;
       await ZegoExpressEngine.instance.setPlayVolume(streamId, playVolume);
-      debugPrint('[Zego] 开始拉流 $streamId');
-      RbVoice.instance.logf('Zego 开始拉流 $streamId');
+      RbVoice.instance.logf('Zego 开始拉流 $streamId（播放音量=$playVolume）');
+      // B 端听筒音量还受系统音量键限制，程序改不了；如果 200 仍然偏小，
+      // 下一步只能把 B 端也放出一个"音量加强"开关，而不是继续抬这个值。
     } catch (e) {
       _playingStreams.remove(streamId);
       debugPrint('[Zego] 拉流失败 $streamId: $e');
@@ -487,6 +490,19 @@ class ZegoService {
         return;
       }
       RbVoice.instance.logf('Zego: 推流已开始 $streamId');
+      // v4.0.58：A 端上行增益。用户报" A 传 B 声音很小"，B 端已经给满播放音量，
+      // 剩下的就在发端：A 端（iPhone 7）默认采集音量 100，开口说话只有 -30dBFS 左右。
+      // 听筒场景（不贴耳说话）给 175（+4.9dB）；免提时给 130（+2.3dB），
+      // 抬太多会把喇叭串回来的回声一起抬上去 → 啸叫。B 端自定义采集不吃这个参数。
+      if (_userId == 'A_User') {
+        final int capVol = Globals.speakerOn ? 130 : 175;
+        try {
+          await ZegoExpressEngine.instance.setCaptureVolume(capVol);
+          RbVoice.instance.logf('Zego 采集音量=$capVol（A 端 免提=${Globals.speakerOn ? "开" : "关"}）');
+        } catch (e) {
+          RbVoice.instance.logf('Zego 采集音量设置失败：$e');
+        }
+      }
       // Zego 在起播放/推流那一瞬间会自己配一次音频会话，很容易把我们刚设好的
       // PlayAndRecord 顶成 SoloAmbient（A 端 iOS 12 就是这样，接起后 1 秒整个
       // 变成 SoloAmbient，采集和输出同时死）。这里在几个关键节点各校正一次，
@@ -932,6 +948,13 @@ class ZegoService {
       Globals.speakerOnNotifier.value = actualOn;
     } else {
       Globals.speakerOnNotifier.value = on;
+    }
+    // v4.0.58：A 端切免提时同步上调/回落采集音量（免提抬高会把喇叭串音一起抬上去）
+    if (_userId == 'A_User' && _publishing) {
+      final int capVol = Globals.speakerOn ? 130 : 175;
+      try {
+        await ZegoExpressEngine.instance.setCaptureVolume(capVol);
+      } catch (_) {}
     }
     final String msg =
         '免提 ${on ? "开" : "关"} 原生=${ok ? "ok" : "failed"} 路由=$route '
