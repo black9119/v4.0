@@ -289,6 +289,7 @@ static int rb_perm_int(void) {
   int _zVocPendingRight;   // 挂起的目标前瞻帧
   double _zVocPendingSince;// 挂起起点（秒），超时兜底用
   int _zRtfHoldBlocks;     // >0 时冻结 RTF 平滑的剩余块数
+  double _zVocFreezeUntil; // v4.0.57：档位棘轮冻结期（秒），期内不再改 voc 上下文
   // v4.0.54：输出速率微调（时钟跟随）。真机日志里环水位长期只有 0~50ms（延迟线目标
   // 180ms），任何一次推理抖动都把环抽干 → 断流；而水位一旦被打空就再也回不来
   // （生产端只按实时速率供料）。这里按水位对取数速率做连续微调（±0.6%，听不出移调），
@@ -1510,14 +1511,15 @@ static id rb_zego_process_config(int sampleRate, int channel) {
   // 换来 fair 下 RTF 从 1.05 压回 0.6 区间，从源头少触发降频与断流。
   _zDitSteps = 2;
   _zLowRtfSince = 0.0;
-  _zVocCtx = 24;
-  _zVocRight = 12;
+  _zVocCtx = 16; // v4.0.57：冷启动直接 16/8（24/12 实测不比它快，只会多切一次档）
+  _zVocRight = 8;  // v4.0.57：与 16/8 起步档配套
   _zThermalTier = 0;
   _zNominalSince = 0.0;
   _zVocPendingCtx = 0;
   _zVocPendingRight = 0;
   _zVocPendingSince = 0.0;
   _zRtfHoldBlocks = 0;
+  _zVocFreezeUntil = 0.0;
   _zReadFrac = 0.0;
   _zRateTrim = 0.0;
   _zRateTrimInteg = 0.0;
@@ -1984,15 +1986,19 @@ static id rb_zego_process_config(int sampleRate, int channel) {
       // 比例 + 积分：只用比例会留下稳态误差（采集时钟天生比 48k 慢 0.5%，
       // 稳态时水位永远差 40% 回不到目标，4.0.53 实测就是常年 0~50ms）；
       // 积分项负责把这个 0.5% 学出来，让水位真正停在延迟线附近（模型仿真：86ms → 143ms）。
+      // v4.0.57：下限 -2% → -4%。真机热态 RTF 会摸到 1.0，此时每秒净亏 0~5% 的样本，
+      // -2% 的调速追不回来，环被抽干后只能靠"丢整帧"补，那才是听得到的咔。
+      // 放宽到 -4% 让调速先消化掉缺口（约 68 音分，短时））。没敢放到 -6%：
+      // -6% 等于降一个小二度，音色会明显下沉，宁可多丢一点点。
       _zRateTrimInteg += err * 0.00005;
       if (_zRateTrimInteg > 0.004) _zRateTrimInteg = 0.004;
-      if (_zRateTrimInteg < -0.02) _zRateTrimInteg = -0.02;
+      if (_zRateTrimInteg < -0.04) _zRateTrimInteg = -0.04;
       double trim = -(err * 0.012 + _zRateTrimInteg); // 水位低 → 取数放慢（step<1，环长回来）
-      if (trim < -0.02) trim = -0.02;
+      if (trim < -0.04) trim = -0.04;
       if (trim > 0.004) trim = 0.004;
       _zRateTrim += (trim - _zRateTrim) * 0.02; // 慢跟随，避免水位抖动变成音高抖动
       if (_zRateTrim > 0.004) _zRateTrim = 0.004;
-      if (_zRateTrim < -0.02) _zRateTrim = -0.02;
+      if (_zRateTrim < -0.04) _zRateTrim = -0.04;
     } else {
       _zRateTrim = 0.0;
       _zRateTrimInteg = 0.0;
@@ -2978,7 +2984,10 @@ static id rb_zego_process_config(int sampleRate, int channel) {
       if (_zRtfHoldBlocks > 0) {
         _zRtfHoldBlocks--;
       } else {
-        _zRtfSm += (rtfNow - _zRtfSm) * 0.05;
+        // v4.0.57：0.05（≈0.4 秒）→ 0.008（≈5 秒）。真机 4.0.56 日志里平滑值在
+        // 0.71~1.22 之间来回穿阈值，档位于是每 0.3~4 秒切一次；拉长到 5 秒后
+        // 单块尖峰带不动它，判断只反映"这一段时间到底跑不跑得动"。
+        _zRtfSm += (rtfNow - _zRtfSm) * 0.008;
       }
     }
     // v4.0.52：自适应降载。语音活跃段 RTF 一过 1.0，ring 就一定见底（4.0.51 实测热机
@@ -3014,21 +3023,21 @@ static id rb_zego_process_config(int sampleRate, int channel) {
         _zNominalSince = 0.0;
       }
 
-      // 目标算力档：热档 1 → ctx 16/8，热档 2 → ctx 12/6；冷则回 24/12（也要求 RTF 低）
-      int wantCtx = 24, wantRight = 12;
-      if (_zThermalTier == 1) {
-        wantCtx = 16; wantRight = 8;
-      } else if (_zThermalTier >= 2) {
-        wantCtx = 12; wantRight = 6;
-      }
-      // v4.0.55：DiT 已固定 2 步（没有降步余量了），RTF 兜底只剩 vocoder 档位：
-      // RTF 一直 >0.85 就在当前档上再降一级（24/12→16/8→12/6）。
-      if (_zRtfSm > 0.85 && _zCallBlocks > 300) {
-        if (wantCtx > 16) { wantCtx = 16; wantRight = 8; }
-        else if (wantCtx > 12) { wantCtx = 12; wantRight = 6; }
-      } else if (_zThermalTier == 0 && _zRtfSm > 0.72 && wantCtx > _zVocCtx) {
-        // 冷态但 RTF 偏高（0.72~0.85）：先别急着把上下文加回去，维持现状
-        wantCtx = _zVocCtx; wantRight = _zVocRight;
+      // v4.0.57：档位单向棘轮。真机 4.0.56（XR 11:04–11:08 那通）实测：平滑 RTF 在
+      // 0.71~1.22 之间反复穿越 0.85/0.72 两条线，4 分钟切了 43 次档、拼接 25 次 ——
+      // 那 25 次拼接就是"频繁咔咔"的主体。而 16/8 与 12/6 的引擎 RTF 实测都是
+      // 0.98~1.05（vocoder 上下文根本不是瓶颈），降档换不来性能，只换来接缝。所以：
+      //   1) 通话内只降不升（棘轮），起步 16/8，最低 12/6；
+      //   2) 每次切换后 60 秒内不再评估（_zVocFreezeUntil），彻底掐掉抖动；
+      //   3) 判断只用 5 秒平滑 RTF，且要求 RTF>0.88 才降，热档 fair 也算一次压力信号。
+      int wantCtx = _zVocCtx;
+      int wantRight = _zVocRight;
+      if (nowS >= _zVocFreezeUntil && _zVocCtx > 12 && _zCallBlocks > 250) {
+        BOOL stressed = (_zRtfSm > 0.88) || (_zThermalTier >= 2);
+        if (stressed) {
+          wantCtx = 12;
+          wantRight = 6;
+        }
       }
       // v4.0.54：不再在音频流动中直接换窗口。4.0.53 真机（XR 08:35:54）就在这一步
       // 之后 0.13 秒报 mel underflow → 自愈重置 → 十秒断流 55 次。改成：先把目标
@@ -3063,6 +3072,8 @@ static id rb_zego_process_config(int sampleRate, int channel) {
           _zVocPendingCtx = 0;
           _zVocPendingRight = 0;
           _zRtfHoldBlocks = timeout ? 16 : 8;
+          // v4.0.57：切完冻结 60 秒，期间不再评估下一次降档（真机抖动最短 0.3 秒）
+          _zVocFreezeUntil = nowS + 60.0;
         }
       }
 
