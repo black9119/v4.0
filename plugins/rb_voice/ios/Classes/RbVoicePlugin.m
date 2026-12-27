@@ -36,7 +36,7 @@
 /// XR 日志（13:37 那通）实测：150ms 基准下环余量在 0~200ms 之间反复打穿，
 /// 一打穿就是一批断流；垫子再厚 30ms 能把常态抖动整段吃掉。
 /// 代价是单向 +30ms，比每秒二十次咔咔划算。
-#define RB_MEANVC2_MAX_DELAY 13440
+#define RB_MEANVC2_MAX_DELAY 17280
 /// v4.0.26：预缓冲基准 40ms → 60ms。
 /// v4.0.46：60ms → 120ms（5760 样本 @48k）。真机数据显示 A12 上推理抖动峰值远超 60ms，
 /// 60ms 垫子会周期性抽干，每抽干一次就是 20ms 空洞 + 淡入，一秒钟四次，听感就是
@@ -44,7 +44,11 @@
 /// v4.0.48：120ms → 150ms（7200 样本 @48k）。XR 日志（10:21 那通，18.2 秒）实测：
 /// 单块 p99=28ms、最大 53ms、首块 208~221ms，120ms 垫子在抖动峰值上仍会被抽干，
 /// 18 秒里欠载 369 次（20 次/秒）。150ms = 最坏单块 53ms + 一帧 20ms + 余量。
-#define RB_MEANVC2_BASE_DELAY 8640
+// v4.0.59：DiT 块长 120ms → 200ms（kChunk 20 帧），引擎现在是"每 200ms 吐一批
+// 音频"。延迟线必须比一批更长，否则每批之间必然欠载：基准 180ms → 260ms
+// （200ms 一批 + 60ms 抖动余量，抖动余量和 v4.0.48 那一档一致）。
+// 代价是端到端延迟 +80ms（引擎算法缓冲 230ms + 延迟线 260ms ≈ 490ms）。
+#define RB_MEANVC2_BASE_DELAY 12480
 /// v4.0.48：生产端节流。环水位一旦达到延迟线就停手，等 Zego 采集回调来取，
 /// 而不是"算多快跑多快、超出就丢样"。旧做法每秒丢 158ms 音频，那才是咔咔的根。
 #define RB_EMERGENCY_BACKLOG 19200
@@ -1886,7 +1890,13 @@ static id rb_zego_process_config(int sampleRate, int channel) {
     // 1.6~3.5 倍放大，就是"咔"和"沙"同时来；先保干净，稳定 2 秒后再慢慢放开。
     if (_zLastUnderrunWall > 0.0 &&
         (CFAbsoluteTimeGetCurrent() - _zLastUnderrunWall) < 2.0) {
-      if (_zOutGain > 1.0) _zOutGain = 1.0;
+      // v4.0.59：原来是"一断流就把增益瞬间钳回 1.0"。XR 日志里增益常态顶到
+      // 1.96（+5.8dB），断流 57 次就是 57 个 -5.8dB 的台阶——台阶本身就是"咔"。
+      // 现在改成每块落 0.02（约 1 秒落到 1.0），声音平滑收回而不是突然变小。
+      if (_zOutGain > 1.0) {
+        _zOutGain -= 0.02;
+        if (_zOutGain < 1.0) _zOutGain = 1.0;
+      }
       if (_zOutGainSm > 1.0) _zOutGainSm += (1.0 - _zOutGainSm) * 0.004;
     }
 
@@ -3032,8 +3042,12 @@ static id rb_zego_process_config(int sampleRate, int channel) {
       //   3) 判断只用 5 秒平滑 RTF，且要求 RTF>0.88 才降，热档 fair 也算一次压力信号。
       int wantCtx = _zVocCtx;
       int wantRight = _zVocRight;
+      // v4.0.59：这一级降档实测零收益——XR 4.0.58 日志里 16/8 的 voc 耗时 31.8ms、
+      // 12/6 是 31.6ms，只差 0.2ms（vocoder 成本被 ONNX 每次调用的固定开销主导），
+      // 但 12/6 的听感比 16/8 差。所以常态通话固定 16/8，只在系统报 serious/critical
+      // 时才降（那是真要保命，不是常态负载）。
       if (nowS >= _zVocFreezeUntil && _zVocCtx > 12 && _zCallBlocks > 250) {
-        BOOL stressed = (_zRtfSm > 0.88) || (_zThermalTier >= 2);
+        BOOL stressed = (_zThermalTier >= 2);
         if (stressed) {
           wantCtx = 12;
           wantRight = 6;

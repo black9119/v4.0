@@ -63,10 +63,17 @@ constexpr int kPosWindow = 12;
 constexpr int kContentAtt = 6 * 4 * 8 * 128;
 constexpr int kContentCnn = 6 * 1 * 256 * 8;
 
-constexpr int kChunk = 12;       // 120 ms
+// v4.0.59：kChunk 12 → 20 帧（200ms）。dit_120ms.onnx 导出时把位置窗口固定成
+// 272（cache+L），实测每调用成本几乎与 L 无关：x86 ORT 上 L=16 是 148.6ms/调用、
+// L=24 只涨到 163.4ms，但单次产出的帧数从 12 变 20 —— 每帧成本 12.38ms → 8.17ms，
+// 便宜 34%。也就是说现在每次调用有三成算力花在"表里没用的位置"上，把块加长就是
+// 摊薄这份固定开销，不改模型、不改采样轨迹。
+constexpr int kChunk = 20;       // 200 ms
 constexpr int kBlock = 4;        // 40 ms look-ahead
 constexpr int kSteps = 3;
-constexpr int kKvMaxFrames = 256;  // ~2.56 s sliding window
+// v4.0.59：kChunk 20 + kBlock 4 = 24，cache 上限压到 244，保证 cache+L = 268
+// 不超过导出时的 272 位置窗口（超出会报 dit cache state bad / 广播失败）。
+constexpr int kKvMaxFrames = 244;  // ~2.44 s sliding window
 
 constexpr int kNFFT = 640;
 constexpr int kHop = 160;
